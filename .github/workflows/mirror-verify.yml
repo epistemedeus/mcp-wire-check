@@ -1,0 +1,89 @@
+name: Standalone mirror contract
+on:
+  push:
+    branches: [codex/verify-v0.1.0]
+  workflow_call:
+    inputs:
+      commit_sha:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  root-action:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Validate exact reviewed mirror input
+        env:
+          APPROVED: b1bd52d7d8a2f41f021d7a789ea0168e3035f364
+          RECEIVED: ${{ inputs.commit_sha || 'b1bd52d7d8a2f41f021d7a789ea0168e3035f364' }}
+        run: |
+          [[ "$RECEIVED" =~ ^[0-9a-f]{40}$ && "$RECEIVED" == "$APPROVED" ]]
+          printf 'EXPECTED_SHA=%s
+' "$RECEIVED" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Save loopback fixture outside the checkout
+        run: cp .github/fixture.py "$RUNNER_TEMP/marketplace-fixture.py"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.EXPECTED_SHA }}
+          persist-credentials: false
+      - name: Receive root and start fixture
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test -f action.yml && test ! -e action.yaml
+          python3 -u "$RUNNER_TEMP/marketplace-fixture.py" > "$RUNNER_TEMP/marketplace-url" 2> "$RUNNER_TEMP/marketplace-fixture.log" &
+          echo "FIXTURE_PID=$!" >> "$GITHUB_ENV"
+          for attempt in {1..50}; do
+            if test -s "$RUNNER_TEMP/marketplace-url"; then break; fi
+            sleep .1
+          done
+          test -s "$RUNNER_TEMP/marketplace-url"
+          printf 'FIXTURE_URL=%s
+' "$(cat "$RUNNER_TEMP/marketplace-url")" >> "$GITHUB_ENV"
+      - name: Positive
+        id: positive
+        uses: ./
+        with:
+          url: ${{ env.FIXTURE_URL }}/pass
+          timeout_seconds: "5"
+          report_to_commons: "true"
+          units_url: ${{ env.FIXTURE_URL }}/units.json
+      - name: Refusal
+        id: refusal
+        uses: ./
+        continue-on-error: true
+        with:
+          url: ${{ env.FIXTURE_URL }}/refuse
+          timeout_seconds: "5"
+          report_to_commons: "true"
+          units_url: ${{ env.FIXTURE_URL }}/units.json
+      - name: Recovery
+        id: recovery
+        uses: ./
+        with:
+          url: ${{ env.FIXTURE_URL }}/pass
+          timeout_seconds: "5"
+          report_to_commons: "true"
+          units_url: ${{ env.FIXTURE_URL }}/units.json
+      - name: Check contract outcomes
+        env:
+          POSITIVE: ${{ steps.positive.outcome }}
+          REFUSAL: ${{ steps.refusal.outcome }}
+          RECOVERY: ${{ steps.recovery.outcome }}
+          GOOD_ERRORS: ${{ steps.positive.outputs.error_count }}
+          BAD_ERRORS: ${{ steps.refusal.outputs.error_count }}
+          RECOVERY_ERRORS: ${{ steps.recovery.outputs.error_count }}
+        run: |
+          test "$POSITIVE/$REFUSAL/$RECOVERY" = success/failure/success
+          test "$GOOD_ERRORS/$RECOVERY_ERRORS" = 0/0
+          [[ "$BAD_ERRORS" =~ ^[1-9][0-9]*$ ]]
+      - name: Stop owned fixture
+        if: always()
+        run: |
+          if test -n "${FIXTURE_PID:-}"; then kill "$FIXTURE_PID" || true; fi

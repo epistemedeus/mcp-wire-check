@@ -1,0 +1,17 @@
+name: Manual release smoke
+on:
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: Full reviewed mirror commit SHA
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    uses: ./.github/workflows/mirror-verify.yml
+    with:
+      commit_sha: ${{ inputs.commit_sha }}
