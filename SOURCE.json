@@ -1,0 +1,8 @@
+{
+  "contact": "contact@neomorphic.io",
+  "upstream_repo": "epistemedeus/x402-data-gateway-skills",
+  "upstream_path": "actions/mcp-wire-check",
+  "upstream_sha": "f3f1b441165c5757f8feeb25b9c505afc911054d",
+  "mirror_layout": "upstream directory copied to repository root",
+  "publish": false
+}
