@@ -22,8 +22,7 @@ jobs:
           RECEIVED: ${{ inputs.commit_sha || 'b1bd52d7d8a2f41f021d7a789ea0168e3035f364' }}
         run: |
           [[ "$RECEIVED" =~ ^[0-9a-f]{40}$ && "$RECEIVED" == "$APPROVED" ]]
-          printf 'EXPECTED_SHA=%s
-' "$RECEIVED" >> "$GITHUB_ENV"
+          printf 'EXPECTED_SHA=%s\n' "$RECEIVED" >> "$GITHUB_ENV"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
@@ -44,8 +43,7 @@ jobs:
             sleep .1
           done
           test -s "$RUNNER_TEMP/marketplace-url"
-          printf 'FIXTURE_URL=%s
-' "$(cat "$RUNNER_TEMP/marketplace-url")" >> "$GITHUB_ENV"
+          printf 'FIXTURE_URL=%s\n' "$(cat "$RUNNER_TEMP/marketplace-url")" >> "$GITHUB_ENV"
       - name: Positive
         id: positive
         uses: ./
