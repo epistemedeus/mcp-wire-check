@@ -1,0 +1,637 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// Contact: contact@neomorphic.io
+// Read-only public HTTPS probe. No npm dependencies.
+
+import { lookup } from "node:dns/promises";
+import { appendFileSync, realpathSync } from "node:fs";
+import http from "node:http";
+import https from "node:https";
+import { isIP } from "node:net";
+import { randomBytes } from "node:crypto";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const MAX_REDIRECTS = 3;
+const MAX_BYTES = 131072;
+const DEFAULT_TIMEOUT_MS = 8000;
+const POINTS = {
+  origin: 15,
+  ai_bots: 25,
+  llms_txt: 15,
+  mcp_server_card: 15,
+  ai_catalog: 10,
+  a2a_agent_card: 10,
+  payment_rail: 10,
+};
+
+const BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 WireCheck/1.0";
+const BOTS = [
+  { name: "GPTBot", ua: "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.2; +https://openai.com/gptbot)" },
+  { name: "ClaudeBot", ua: "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; ClaudeBot/1.0; +https://www.anthropic.com)" },
+  { name: "PerplexityBot", ua: "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; PerplexityBot/1.0; +https://perplexity.ai/perplexitybot)" },
+];
+
+export class ProbeError extends Error {
+  constructor(code, reason) {
+    super(`${code}: ${reason}`);
+    this.name = "ProbeError";
+    this.code = code;
+    this.reason = reason;
+  }
+}
+
+export function gradeFor(score) {
+  if (score >= 90) return "A";
+  if (score >= 80) return "B";
+  if (score >= 70) return "C";
+  if (score >= 60) return "D";
+  return "F";
+}
+
+export function assessAddress(address) {
+  const raw = String(address).trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const kind = isIP(raw);
+  if (kind === 4) return assessV4(raw);
+  if (kind === 6) return assessV6(raw);
+  return { reason: "invalid", blocked: true };
+}
+
+function assessV4(ip) {
+  const parts = ip.split(".").map((part) => Number(part));
+  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
+    return { reason: "invalid", blocked: true };
+  }
+  const [a, b] = parts;
+  if (a === 0) return { reason: "unspecified", blocked: true };
+  if (a === 10) return { reason: "rfc1918", blocked: true };
+  if (a === 100 && b >= 64 && b <= 127) return { reason: "cgnat", blocked: true };
+  if (a === 127) return { reason: "loopback", blocked: true };
+  if (a === 169 && b === 254) return { reason: "link_local", blocked: true };
+  if (a === 172 && b >= 16 && b <= 31) return { reason: "rfc1918", blocked: true };
+  if (a === 192 && b === 168) return { reason: "rfc1918", blocked: true };
+  if (a === 192 && b === 0 && parts[2] === 0) return { reason: "special", blocked: true };
+  if (a === 192 && b === 0 && parts[2] === 2) return { reason: "documentation", blocked: true };
+  if (a === 198 && b === 51 && parts[2] === 100) return { reason: "documentation", blocked: true };
+  if (a === 203 && b === 0 && parts[2] === 113) return { reason: "documentation", blocked: true };
+  if (a === 198 && (b === 18 || b === 19)) return { reason: "benchmarking", blocked: true };
+  if (a === 192 && b === 88 && parts[2] === 99) return { reason: "relay", blocked: true };
+  if (a >= 224 && a <= 239) return { reason: "multicast", blocked: true };
+  if (a >= 240) return { reason: "reserved", blocked: true };
+  return { reason: "public", blocked: false };
+}
+
+function assessV6(ip) {
+  const groups = expandV6(ip);
+  if (!groups) return { reason: "invalid", blocked: true };
+  const mapped = ipv4Mapped(groups);
+  if (mapped) return assessV4(mapped);
+  if (groups.every((group) => group === 0)) return { reason: "unspecified", blocked: true };
+  if (groups[7] === 1 && groups.slice(0, 7).every((group) => group === 0)) return { reason: "loopback", blocked: true };
+  if ((groups[0] & 0xfe00) === 0xfc00) return { reason: "ula", blocked: true };
+  if ((groups[0] & 0xffc0) === 0xfe80) return { reason: "link_local", blocked: true };
+  if ((groups[0] & 0xff00) === 0xff00) return { reason: "multicast", blocked: true };
+  if ((groups[0] & 0xffc0) === 0xfec0) return { reason: "site_local", blocked: true };
+  if (groups[0] === 0x2001 && groups[1] === 0x0db8) return { reason: "documentation", blocked: true };
+  if (groups[0] === 0x2001 && groups[1] === 0) return { reason: "teredo", blocked: true };
+  if (groups[0] === 0x2002) return { reason: "6to4", blocked: true };
+  if (groups[0] === 0x64 && groups[1] === 0xff9b && groups[2] === 1) return { reason: "local_nat64", blocked: true };
+  if (groups[0] === 0x100 && groups.slice(1).every((group) => group === 0)) return { reason: "discard", blocked: true };
+  return { reason: "public", blocked: false };
+}
+
+function ipv4Mapped(groups) {
+  if (groups[5] !== 0xffff || groups.slice(0, 5).some((group) => group !== 0)) return null;
+  const hi = groups[6];
+  const lo = groups[7];
+  return [(hi >> 8) & 255, hi & 255, (lo >> 8) & 255, lo & 255].join(".");
+}
+
+function expandV6(ip) {
+  let text = ip.toLowerCase();
+  if (text.includes(".")) {
+    const last = text.lastIndexOf(":");
+    const parts = text.slice(last + 1).split(".").map((part) => Number(part));
+    if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return null;
+    const hi = ((parts[0] << 8) | parts[1]).toString(16);
+    const lo = ((parts[2] << 8) | parts[3]).toString(16);
+    text = `${text.slice(0, last + 1)}${hi}:${lo}`;
+  }
+  const halves = text.split("::");
+  if (halves.length > 2) return null;
+  const parse = (piece) => (piece ? piece.split(":").filter(Boolean) : []);
+  const head = parse(halves[0]);
+  if (halves.length === 1) {
+    if (head.length !== 8) return null;
+    return head.map((group) => parseInt(group, 16));
+  }
+  const tail = parse(halves[1]);
+  if (head.length + tail.length > 8) return null;
+  const missing = 8 - head.length - tail.length;
+  const groups = [...head, ...Array(missing).fill("0"), ...tail];
+  if (groups.length !== 8 || groups.some((group) => !/^[0-9a-f]{1,4}$/i.test(String(group)))) return null;
+  return groups.map((group) => parseInt(group, 16));
+}
+
+function stripHost(hostname) {
+  return String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+}
+
+function blockedName(hostname) {
+  if (!hostname) return "hostname";
+  if (hostname.includes(" ") || hostname.includes("\\") || hostname.includes("@")) return "hostname";
+  if (hostname === "metadata" || hostname === "metadata.google.internal" || hostname.endsWith(".metadata.google.internal")) {
+    return "metadata";
+  }
+  if (hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".local") || hostname.endsWith(".internal") || hostname.endsWith(".localdomain") || hostname.endsWith(".home.arpa") || hostname.endsWith(".lan")) {
+    return "local_name";
+  }
+  if (!hostname.includes(".") && !isIP(hostname)) return "single_label";
+  if (/^\d+$/.test(hostname)) return "decimal_ip";
+  return "";
+}
+
+function isExactLoopback(hostname) {
+  const host = stripHost(hostname);
+  return host === "127.0.0.1" || host === "::1";
+}
+
+async function defaultResolve(hostname) {
+  const rows = await lookup(hostname, { all: true, verbatim: true });
+  return rows.map((row) => ({ address: row.address, family: row.family }));
+}
+
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error("timeout"), { code: "ETIMEDOUT" })), ms);
+  });
+  return Promise.race([promise.finally(() => clearTimeout(timer)), timeout]);
+}
+
+export async function pinTarget(urlString, options = {}) {
+  let url;
+  try {
+    url = new URL(String(urlString).trim());
+  } catch {
+    throw new ProbeError("invalid_url", "url");
+  }
+  if (url.username || url.password) throw new ProbeError("ssrf_blocked", "credentials");
+  if (url.protocol !== "https:" && url.protocol !== "http:") throw new ProbeError("ssrf_blocked", "scheme");
+  const hostname = stripHost(url.hostname);
+  const loopbackHttp = options.allowLoopback === true && url.protocol === "http:" && isExactLoopback(hostname);
+  if (url.protocol !== "https:" && !loopbackHttp) throw new ProbeError("ssrf_blocked", "scheme");
+  const nameBlock = blockedName(hostname);
+  if (nameBlock && !loopbackHttp) throw new ProbeError("ssrf_blocked", nameBlock);
+
+  let address;
+  if (isIP(hostname)) {
+    const judgment = assessAddress(hostname);
+    if (judgment.blocked && !(loopbackHttp && judgment.reason === "loopback")) {
+      throw new ProbeError("ssrf_blocked", judgment.reason);
+    }
+    address = hostname;
+  } else {
+    let records;
+    try {
+      const resolve = options.resolve || defaultResolve;
+      records = await withTimeout(Promise.resolve().then(() => resolve(hostname)), options.dnsTimeoutMs || 2000);
+    } catch (error) {
+      if (error instanceof ProbeError) throw error;
+      throw new ProbeError(error.code === "ETIMEDOUT" ? "timeout" : "dns_unresolved", "dns");
+    }
+    if (!Array.isArray(records) || records.length === 0) throw new ProbeError("dns_unresolved", "dns");
+    for (const record of records) {
+      const judgment = assessAddress(record.address);
+      if (judgment.blocked) throw new ProbeError("ssrf_blocked", judgment.reason);
+    }
+    address = String(records[0].address).replace(/^\[|\]$/g, "");
+  }
+
+  const copy = new URL(url.href);
+  copy.hash = "";
+  copy.username = "";
+  copy.password = "";
+  return {
+    href: copy.href,
+    protocol: copy.protocol,
+    address,
+    hostname,
+    hostHeader: copy.host,
+    port: Number(copy.port || (copy.protocol === "https:" ? 443 : 80)),
+    pathname: copy.pathname || "/",
+    search: copy.search || "",
+    sni: hostname,
+  };
+}
+
+function flattenHeaders(headers) {
+  const out = {};
+  for (const [key, value] of Object.entries(headers || {})) {
+    const name = String(key).toLowerCase();
+    if (name === "set-cookie" || name === "cookie" || name === "authorization" || name === "proxy-authorization") continue;
+    if (Array.isArray(value)) out[name] = value.map((item) => String(item)).join(", ");
+    else if (value != null) out[name] = String(value);
+  }
+  return out;
+}
+
+function normalize(raw) {
+  const headers = flattenHeaders(raw?.headers || {});
+  const body = typeof raw?.body === "string" ? raw.body.slice(0, MAX_BYTES) : "";
+  const contentType = headers["content-type"] || "";
+  let json = null;
+  const trimmed = body.trim();
+  if (contentType.includes("json") || trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") json = parsed;
+    } catch {
+      json = null;
+    }
+  }
+  const server = (headers.server || "").toLowerCase();
+  const cloudflare = server.includes("cloudflare")
+    || headers["cf-ray"] != null
+    || headers["cf-mitigated"] != null
+    || /cloudflare|attention required|sorry, you have been blocked/i.test(body);
+  return {
+    status: Number(raw?.status) || 0,
+    headers,
+    body,
+    json,
+    cloudflare,
+    location: headers.location || "",
+  };
+}
+
+function emptyResponse() {
+  return { status: 0, headers: {}, body: "", json: null, cloudflare: false, location: "" };
+}
+
+function nodeRequest(target, ua, timeoutMs) {
+  const timeout = timeoutMs || DEFAULT_TIMEOUT_MS;
+  const lib = target.protocol === "https:" ? https : http;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    const req = lib.request({
+      host: target.address,
+      port: target.port,
+      method: "GET",
+      path: `${target.pathname}${target.search}`,
+      servername: target.protocol === "https:" ? target.sni : undefined,
+      headers: {
+        Host: target.hostHeader,
+        "User-Agent": ua,
+        Accept: "application/json, text/plain, text/markdown, */*;q=0.1",
+        "Accept-Encoding": "identity",
+        Connection: "close",
+      },
+      rejectUnauthorized: true,
+      timeout,
+    }, (res) => {
+      const chunks = [];
+      let size = 0;
+      const done = () => finish(normalize({
+        status: res.statusCode || 0,
+        headers: res.headers,
+        body: Buffer.concat(chunks).toString("utf8"),
+      }));
+      res.on("data", (chunk) => {
+        if (size >= MAX_BYTES) return;
+        const room = MAX_BYTES - size;
+        chunks.push(chunk.length > room ? chunk.subarray(0, room) : chunk);
+        size += Math.min(chunk.length, room);
+        if (size >= MAX_BYTES) {
+          // IncomingMessage.destroy() on this TLS response exits the process. Keep the bytes already read.
+          done();
+          res.pause();
+          req.destroy();
+        }
+      });
+      res.on("end", done);
+      res.on("error", done);
+    });
+    req.on("timeout", () => {
+      req.destroy();
+      finish(emptyResponse());
+    });
+    req.on("error", () => finish(emptyResponse()));
+    req.end();
+  });
+}
+
+function isRedirect(status) {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+}
+
+async function fetchFollowing(startUrl, ua, options) {
+  let current = startUrl;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    const target = await pinTarget(current, options);
+    let response;
+    try {
+      response = options.requestImpl
+        ? normalize(await options.requestImpl(target, { ua }))
+        : await nodeRequest(target, ua, options.timeoutMs);
+    } catch (error) {
+      if (error instanceof ProbeError) throw error;
+      return emptyResponse();
+    }
+    if (!isRedirect(response.status) || !response.location || hop === MAX_REDIRECTS) return response;
+    current = new URL(response.location, current).href;
+  }
+  return emptyResponse();
+}
+
+function jsonObject(response) {
+  return Boolean(response
+    && response.status === 200
+    && response.json
+    && !Array.isArray(response.json)
+    && Object.keys(response.json).length > 0);
+}
+
+function llmsText(response) {
+  if (!response || response.status !== 200) return false;
+  const body = response.body.trim();
+  if (!body) return false;
+  const head = body.slice(0, 240).toLowerCase();
+  if (head.startsWith("<!doctype") || head.startsWith("<html") || head.includes("<head>")) return false;
+  return true;
+}
+
+function paymentSignal(page, x402) {
+  if (page.status === 402) return "HTTP 402 payment challenge";
+  if (page.headers["payment-required"]) return "PAYMENT-REQUIRED header";
+  if (page.headers["x-payment"]) return "x-payment header";
+  const www = page.headers["www-authenticate"] || "";
+  if (/\bpayment\b/i.test(www) || /x402/i.test(www)) return "WWW-Authenticate payment challenge";
+  if (jsonObject(x402)) return "/.well-known/x402 JSON";
+  return "";
+}
+
+function check(id, pass, detail) {
+  const points = POINTS[id];
+  return { id, pass, skipped: false, points, earned: pass ? points : 0, detail };
+}
+
+function collapsed(id, detail) {
+  return {
+    classification: id,
+    checks: [{ id, pass: false, skipped: false, points: 100, earned: 0, detail }],
+  };
+}
+
+function scoreProbes(page, bots, files, checkBots) {
+  const discovery = [files.llms, files.mcp, files.catalog, files.a2a, files.x402];
+  const statuses = [page, ...discovery].map((item) => item.status);
+  if (statuses.every((status) => status === 401)) {
+    return collapsed("auth_gated", "HTTP 401 authentication required. The URL is gated, not missing.");
+  }
+  if (statuses.every((status) => status === 404)) {
+    return collapsed("not_found", "HTTP 404. The URL did not resolve to a document.");
+  }
+  if (statuses.every((status) => status >= 500 && status <= 599)) {
+    return collapsed("server_error", `HTTP ${page.status} server error.`);
+  }
+  if (statuses.every((status) => status === 0)) {
+    return collapsed("unreachable", "The origin did not answer.");
+  }
+
+  const checks = [];
+  const originOk = page.status === 402 || (page.status >= 200 && page.status < 300);
+  if (originOk) checks.push(check("origin", true, `HTTP ${page.status}`));
+  else if (page.status === 401) checks.push({ ...check("origin", false, "HTTP 401 authentication required."), id: "auth_gated" });
+  else if (page.status === 403) checks.push({ ...check("origin", false, "HTTP 403 for a browser client."), id: "browser_blocked" });
+  else if (page.status === 404) checks.push({ ...check("origin", false, "HTTP 404. The URL did not resolve to a document."), id: "not_found" });
+  else if (page.status >= 500 && page.status <= 599) checks.push({ ...check("origin", false, `HTTP ${page.status} server error.`), id: "server_error" });
+  else if (page.status === 0) checks.push({ ...check("origin", false, "The origin did not answer."), id: "unreachable" });
+  else checks.push(check("origin", false, page.redirectLimited ? "Redirect limit reached." : `HTTP ${page.status}`));
+
+  if (!checkBots) {
+    checks.push({ id: "ai_bots", pass: true, skipped: true, points: POINTS.ai_bots, earned: POINTS.ai_bots, detail: "Bot probes skipped." });
+  } else {
+    const allowed = (bot) => bot.status === 402 || (bot.status >= 200 && bot.status < 300);
+    const pass = bots.length === BOTS.length && bots.every(allowed);
+    const denied = bots.filter((bot) => !allowed(bot));
+    const cloudflare = denied.some((bot) => bot.cloudflare);
+    const detail = pass
+      ? "GPTBot, ClaudeBot, and PerplexityBot were allowed."
+      : cloudflare
+        ? `HTTP 403 from Cloudflare for ${denied.map((bot) => bot.name).join(", ")}.`
+        : `Blocked user agents: ${denied.map((bot) => `${bot.name} HTTP ${bot.status}`).join(", ")}.`;
+    checks.push({ ...check("ai_bots", pass, detail), cloudflare });
+  }
+
+  checks.push(check("llms_txt", llmsText(files.llms), llmsText(files.llms) ? "HTTP 200 text" : `HTTP ${files.llms.status}`));
+  checks.push(check("mcp_server_card", jsonObject(files.mcp), jsonObject(files.mcp) ? "HTTP 200 JSON" : `HTTP ${files.mcp.status}`));
+  checks.push(check("ai_catalog", jsonObject(files.catalog), jsonObject(files.catalog) ? "HTTP 200 JSON" : `HTTP ${files.catalog.status}`));
+  checks.push(check("a2a_agent_card", jsonObject(files.a2a), jsonObject(files.a2a) ? "HTTP 200 JSON" : `HTTP ${files.a2a.status}`));
+  const paid = paymentSignal(page, files.x402);
+  checks.push(check("payment_rail", Boolean(paid), paid || "No x402 or MPP payment signal"));
+
+  let classification = "ok";
+  if (checks.some((item) => item.id === "ai_bots" && !item.pass && item.cloudflare)) classification = "ai_bot_blocked";
+  else if (checks.some((item) => !item.pass && !item.skipped)) classification = "gaps";
+  return { classification, checks };
+}
+
+function publicReport(url, built) {
+  const encoded = encodeURIComponent(url);
+  const wireCheck = `https://neomorphic.io/lab/wire-check?url=${encoded}`;
+  const diagnose = `https://samedaydesk.com/api/wire-repair/diagnose?url=${encoded}`;
+  const score = built.checks.reduce((sum, item) => sum + item.earned, 0);
+  const failingChecks = built.checks.filter((item) => !item.pass && !item.skipped).map((item) => item.id);
+  return {
+    url,
+    score,
+    grade: gradeFor(score),
+    classification: built.classification,
+    failingChecks,
+    checks: built.checks.map((item) => ({
+      id: item.id,
+      pass: item.pass,
+      skipped: item.skipped,
+      points: item.points,
+      earned: item.earned,
+      detail: item.detail,
+      ...(item.cloudflare ? { cloudflare: true } : {}),
+    })),
+    badge: `[![Agent Wire Score](https://neomorphic.io/api/lab/v1/badge.svg?url=${encoded})](${wireCheck})`,
+    links: { wireCheck, diagnose },
+  };
+}
+
+const CHECK_LABELS = {
+  origin: "Origin",
+  auth_gated: "Authentication",
+  browser_blocked: "Browser access",
+  not_found: "URL",
+  server_error: "Origin",
+  unreachable: "Origin",
+  ai_bots: "AI bots",
+  llms_txt: "llms.txt",
+  mcp_server_card: "MCP server card",
+  ai_catalog: "AI catalog",
+  a2a_agent_card: "A2A agent card",
+  payment_rail: "x402 or MPP",
+};
+
+export function renderSummary(report) {
+  const rows = report.checks.map((item) => {
+    const result = item.skipped ? "skipped" : item.pass ? "pass" : "fail";
+    const detail = String(item.detail).replace(/\|/g, "/").replace(/\s+/g, " ");
+    return `| ${CHECK_LABELS[item.id] || item.id} | ${result} | ${item.earned}/${item.points} | ${detail} |`;
+  });
+  return [
+    "## Wire Check",
+    "",
+    "| | |",
+    "| --- | --- |",
+    `| Score | ${report.score}/100 |`,
+    `| Grade | ${report.grade} |`,
+    `| URL | \`${report.url}\` |`,
+    `| Failing checks | ${report.failingChecks.length ? report.failingChecks.join(", ") : "none"} |`,
+    "",
+    "| Check | Result | Points | Detail |",
+    "| --- | --- | --- | --- |",
+    ...rows,
+    "",
+    "| Fix | Link |",
+    "| --- | --- |",
+    `| Wire Check lab | [Open the scored report](${report.links.wireCheck}) |`,
+    `| Repair diagnosis | [Diagnose this URL](${report.links.diagnose}) |`,
+    "",
+    "Badge:",
+    "",
+    "```",
+    report.badge,
+    "```",
+    "",
+  ].join("\n");
+}
+
+async function audit(url, options) {
+  const pinned = await pinTarget(url, options);
+  const pageUrl = pinned.href;
+  const origin = new URL(pageUrl).origin;
+  const files = {
+    llms: `${origin}/llms.txt`,
+    mcp: `${origin}/.well-known/mcp/server-card.json`,
+    catalog: `${origin}/.well-known/ai-catalog.json`,
+    a2a: `${origin}/.well-known/agent-card.json`,
+    x402: `${origin}/.well-known/x402`,
+  };
+  const pagePromise = fetchFollowing(pageUrl, BROWSER_UA, options);
+  const botPromise = options.checkBots
+    ? Promise.all(BOTS.map(async (bot) => {
+      const response = await fetchFollowing(pageUrl, bot.ua, options);
+      return { name: bot.name, status: response.status, cloudflare: response.status >= 400 && response.cloudflare };
+    }))
+    : Promise.resolve([]);
+  const filePromise = Promise.all(Object.entries(files).map(async ([key, href]) => [key, await fetchFollowing(href, BROWSER_UA, options)]));
+  const [page, bots, fileRows] = await Promise.all([pagePromise, botPromise, filePromise]);
+  const loaded = Object.fromEntries(fileRows);
+  return publicReport(pageUrl, scoreProbes(page, bots, loaded, options.checkBots));
+}
+
+function parseFailBelow(value) {
+  if (value === undefined || value === null || String(value).trim() === "") return 0;
+  const text = String(value).trim();
+  if (!/^\d+$/.test(text)) throw new ProbeError("invalid_input", "fail-below");
+  const number = Number(text);
+  if (number > 100) throw new ProbeError("invalid_input", "fail-below");
+  return number;
+}
+
+function parseBool(value, fallback) {
+  if (value === undefined || value === null || String(value).trim() === "") return fallback;
+  if (value === true || value === false) return value;
+  const text = String(value).trim().toLowerCase();
+  if (text === "true") return true;
+  if (text === "false") return false;
+  throw new ProbeError("invalid_input", "boolean");
+}
+
+function allowLoopbackFrom(options, env) {
+  if (options.allowLoopback === true) return true;
+  if (options.allowLoopback === false) return false;
+  return env.WIRE_CHECK_ALLOW_LOOPBACK === "1"
+    && typeof env.NODE_TEST_CONTEXT === "string"
+    && env.NODE_TEST_CONTEXT.length > 0;
+}
+
+function writeOutput(file, report) {
+  if (!file) return;
+  let delim = `WIREJSON_${randomBytes(8).toString("hex")}`;
+  const json = JSON.stringify(report);
+  if (json.includes(delim)) delim = `WIREJSON_${randomBytes(16).toString("hex")}`;
+  appendFileSync(file, [
+    `score=${report.score}`,
+    `grade=${report.grade}`,
+    `failing-checks=${report.failingChecks.join(",")}`,
+    `report-json<<${delim}`,
+    json,
+    delim,
+    "",
+  ].join("\n"));
+}
+
+export async function run(options = {}) {
+  const env = options.env || process.env;
+  try {
+    const failBelow = parseFailBelow(options.failBelow !== undefined ? options.failBelow : env.INPUT_FAIL_BELOW);
+    const checkBots = parseBool(options.checkBots !== undefined ? options.checkBots : env.INPUT_CHECK_BOTS, true);
+    const stepSummary = parseBool(
+      options.stepSummary !== undefined ? options.stepSummary : env.INPUT_GITHUB_STEP_SUMMARY,
+      true,
+    );
+    const url = String(options.url !== undefined ? options.url : (env.INPUT_URL || "")).trim();
+    if (!url) throw new ProbeError("invalid_input", "url");
+    const report = await audit(url, {
+      allowLoopback: allowLoopbackFrom(options, env),
+      resolve: options.resolve,
+      requestImpl: options.requestImpl,
+      timeoutMs: options.timeoutMs,
+      dnsTimeoutMs: options.dnsTimeoutMs,
+      checkBots,
+    });
+    const outputPath = options.outputPath !== undefined ? options.outputPath : env.GITHUB_OUTPUT;
+    const summaryPath = options.summaryPath !== undefined ? options.summaryPath : env.GITHUB_STEP_SUMMARY;
+    writeOutput(outputPath, report);
+    if (stepSummary) {
+      const markdown = renderSummary(report);
+      if (summaryPath) appendFileSync(summaryPath, markdown.endsWith("\n") ? markdown : `${markdown}\n`);
+      else console.log(markdown);
+    }
+    const code = report.score < failBelow ? 1 : 0;
+    console.log(`Wire Score ${report.score}/100 grade ${report.grade}`);
+    if (code === 1) console.log(`::error::Wire Score ${report.score} is below the fail-below threshold`);
+    return { code, report };
+  } catch (error) {
+    const code = error instanceof ProbeError ? error.code : "probe_failed";
+    const reason = error instanceof ProbeError ? error.reason : "probe_failed";
+    console.error(`${code}: ${reason}`);
+    console.log(`::error::${code}: ${reason}`);
+    return { code: 2, report: null, error: { code, reason } };
+  }
+}
+
+function invokedDirectly() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
+  } catch {
+    return import.meta.url === pathToFileURL(process.argv[1]).href;
+  }
+}
+
+if (invokedDirectly()) {
+  const result = await run();
+  process.exit(result.code);
+}
