@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -11,14 +11,21 @@ import { fileURLToPath } from "node:url";
 import {
   assessAddress,
   budgetGrade,
+  COMMENT_MARKER,
+  LEADERBOARD_URL,
+  REPAIR_OFFERS,
   gradeFor,
   isWriteToolName,
   mcpBadgeUrl,
+  offerForCheck,
   parseMcpMessages,
   parseMcpUrlArg,
+  recommendRepair,
+  renderPullRequestComment,
   rpcResult,
   run,
   summarizeTools,
+  syncStickyComment,
 } from "../run.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -561,8 +568,8 @@ test("an llms.txt over 100,000 bytes is flagged and deducts 15 points", async ()
     assert.match(size.detail, /context-bloat: 135,734 bytes > 100,000 byte budget/);
     assert.match(size.detail, /Keep \/llms\.txt as a compact index under 100 KB and put verbose docs at \/llms-full\.txt/);
     assert.match(size.detail, /first 80,000 characters/);
-    assert.match(size.detail, /One line for your customers' AI/);
-    assert.match(size.detail, /https:\/\/samedaydesk\.com\/care\/buy\?offer=agent_front_door/);
+    assert.match(size.detail, /Hand one job to AI/);
+    assert.match(size.detail, /https:\/\/samedaydesk\.com\/checkout\?offer=agent_workflow/);
     assert.equal(size.detail.includes("249"), false);
     assert.equal(size.detail.includes("USD"), false);
     assert.equal(size.detail.includes("\u2014"), false);
@@ -1660,6 +1667,12 @@ test("the root action stays dependency free and names the published repairs", ()
     "https://samedaydesk.com/care/buy?offer=agent_front_door",
     "https://samedaydesk.com/checkout?offer=agent_mcp_server",
     "https://samedaydesk.com/care/buy?offer=machine_payment_route",
+    "https://samedaydesk.com/care/buy?offer=agent_storefront",
+    "https://samedaydesk.com/care/buy?offer=keep_it_working",
+    "https://neomorphic.io/lab/leaderboard/?src=wire-check",
+    "https://api.neomorphic.io/api/lab/v1/mcp-budget-badge.svg?url=https%3A%2F%2Fagents.samedaydesk.com%2Fmcp%2Fcompact",
+    "comment: \"true\"",
+    "$100/mo",
     "https://samedaydesk.com/api/wire-repair/badge.svg?url=https%3A%2F%2Fagents.samedaydesk.com",
     "https://neomorphic.io/lab/wire-check",
     "https://samedaydesk.com",
@@ -1681,8 +1694,453 @@ test("the root action stays dependency free and names the published repairs", ()
   assert.match(action, /mcp_badge_url:/);
   assert.match(action, /pr_comment_markdown:/);
   assert.match(action, /INPUT_MCP_URL:/);
+  assert.match(action, /comment:/);
+  assert.match(action, /default: "false"/);
+  assert.match(action, /INPUT_COMMENT:/);
+  assert.match(action, /GITHUB_TOKEN:/);
   const source = readFileSync(runPath, "utf8");
   const imports = [...source.matchAll(/from\s+["']([^"']+)["']/g)].map((match) => match[1]);
   assert.equal(imports.length > 0, true);
   assert.equal(imports.every((item) => item.startsWith("node:")), true);
+});
+
+function commentReport(failing, extra = {}) {
+  const ids = failing.length ? failing : ["origin", "llms_txt", "bare_402"];
+  return {
+    url: "https://example.com/",
+    score: failing.length ? 40 : 100,
+    grade: failing.length ? "F" : "A",
+    failingChecks: [...failing],
+    checks: ids.map((id) => ({
+      id,
+      pass: !failing.includes(id),
+      skipped: false,
+      points: 10,
+      earned: failing.includes(id) ? 0 : 10,
+      detail: `${id} fixture`,
+    })),
+    links: {
+      wireCheck: "https://neomorphic.io/lab/wire-check?url=https%3A%2F%2Fexample.com%2F",
+      diagnose: "https://samedaydesk.com/api/wire-repair/diagnose?url=https%3A%2F%2Fexample.com%2F",
+    },
+    ...extra,
+  };
+}
+
+function githubApi() {
+  const comments = [];
+  const seen = [];
+  let seq = 1;
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    const body = await readReqBody(req);
+    const authorization = req.headers.authorization || "";
+    seen.push({ method: req.method, path: url.pathname, authorization, body });
+    if (authorization === "Bearer no-write") {
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end(JSON.stringify({ message: "Resource not accessible by integration" }));
+      return;
+    }
+    if (authorization === "Bearer boom") {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ message: "unavailable" }));
+      return;
+    }
+    if (req.method === "GET" && /\/issues\/\d+\/comments$/.test(url.pathname)) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(comments.map((row) => ({ ...row }))));
+      return;
+    }
+    if (req.method === "POST" && /\/issues\/\d+\/comments$/.test(url.pathname)) {
+      const row = { id: seq, body: JSON.parse(body).body };
+      seq += 1;
+      comments.push(row);
+      res.writeHead(201, { "content-type": "application/json" });
+      res.end(JSON.stringify(row));
+      return;
+    }
+    if (req.method === "PATCH" && /\/issues\/comments\/\d+$/.test(url.pathname)) {
+      const id = Number(url.pathname.split("/").pop());
+      const row = comments.find((item) => item.id === id);
+      if (!row) {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end("{}");
+        return;
+      }
+      row.body = JSON.parse(body).body;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(row));
+      return;
+    }
+    res.writeHead(404, { "content-type": "text/plain" });
+    res.end("missing");
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      resolve({
+        seen,
+        comments,
+        url: `http://127.0.0.1:${port}`,
+        close: () => new Promise((done) => server.close(done)),
+      });
+    });
+  });
+}
+
+async function pullEvent(number = 7) {
+  const dir = await mkdtemp(path.join(tmpdir(), "wire-check-event-"));
+  const eventPath = path.join(dir, "event.json");
+  await writeFile(eventPath, JSON.stringify({ pull_request: { number } }));
+  return eventPath;
+}
+
+test("published repairs keep all six prices and map each failing check", () => {
+  assert.deepEqual(REPAIR_OFFERS.map((offer) => [offer.id, offer.usd, offer.price, offer.url]), [
+    ["agent_workflow", 149, "$149", "https://samedaydesk.com/checkout?offer=agent_workflow"],
+    ["agent_front_door", 249, "$249", "https://samedaydesk.com/care/buy?offer=agent_front_door"],
+    ["agent_mcp_server", 349, "$349", "https://samedaydesk.com/checkout?offer=agent_mcp_server"],
+    ["machine_payment_route", 499, "$499", "https://samedaydesk.com/care/buy?offer=machine_payment_route"],
+    ["agent_storefront", 999, "$999", "https://samedaydesk.com/care/buy?offer=agent_storefront"],
+    ["keep_it_working", 100, "$100/mo", "https://samedaydesk.com/care/buy?offer=keep_it_working"],
+  ]);
+  const pairs = [
+    ["llms_txt_oversized", "agent_workflow"],
+    ["ai_bots", "agent_workflow"],
+    ["ai_bot_ua_blocked", "agent_workflow"],
+    ["a2a_agent_card", "agent_workflow"],
+    ["a2a_invalid_or_missing_card", "agent_workflow"],
+    ["llms_txt", "agent_front_door"],
+    ["llms_txt_missing", "agent_front_door"],
+    ["endpoint_dead", "agent_front_door"],
+    ["not_found", "agent_front_door"],
+    ["mcp_server_card", "agent_front_door"],
+    ["ai_catalog", "agent_front_door"],
+    ["sep2127_missing_canonical_server_card", "agent_front_door"],
+    ["sep2127_missing_ai_catalog", "agent_front_door"],
+    ["auth_gated", "agent_mcp_server"],
+    ["auth_required", "agent_mcp_server"],
+    ["bare_402", "machine_payment_route"],
+    ["payment_rail", "machine_payment_route"],
+    ["cors_missing_payment_required", "machine_payment_route"],
+    ["x402_header_overflow_8192", "machine_payment_route"],
+    ["x402_header_over_6500", "machine_payment_route"],
+    ["x402_missing_bazaar_extension", "agent_storefront"],
+  ];
+  for (const [checkId, offerId] of pairs) {
+    const offer = offerForCheck(checkId);
+    assert.equal(offer.id, offerId, checkId);
+    const body = renderPullRequestComment(commentReport([checkId]));
+    assert.equal(body.startsWith(COMMENT_MARKER), true, checkId);
+    assert.equal(body.includes(offer.url), true, checkId);
+    assert.equal(body.includes(`(${offer.price})`), true, checkId);
+    assert.equal(body.includes(LEADERBOARD_URL), true, checkId);
+    assert.equal(body.includes("\u2014"), false, checkId);
+    assert.match(body, /This score is this run's HTTP read, and it is not a guarantee\./);
+  }
+  const payment = renderPullRequestComment(commentReport(["x402_header_over_6500", "bare_402"]));
+  assert.match(payment, /offer=machine_payment_route/);
+  assert.match(payment, /src=wire-check/);
+  assert.match(payment, /\$499/);
+  assert.match(payment, /\| Bare HTTP 402 \| fail \|/);
+  const rankedIds = ["llms_txt_oversized", "llms_txt", "auth_required", "bare_402", "x402_missing_bazaar_extension"];
+  const ranked = renderPullRequestComment(commentReport(rankedIds));
+  assert.equal(recommendRepair(rankedIds).id, "agent_storefront");
+  assert.match(ranked, /\| Next \| \[A shop AI agents can buy from\]\(https:\/\/samedaydesk\.com\/care\/buy\?offer=agent_storefront\) \(\$999\) \|/);
+  assert.match(ranked, /\| llms\.txt \| fail \|/);
+  for (const price of ["$149", "$249", "$349", "$499", "$999"]) assert.equal(ranked.includes(price), true, price);
+  const clean = renderPullRequestComment(commentReport([]));
+  assert.match(clean, /offer=keep_it_working/);
+  assert.match(clean, /\$100\/mo/);
+  assert.match(clean, /\| Failing checks \| none \|/);
+  assert.equal(clean.includes("offer=agent_storefront"), false);
+  assert.equal(clean.includes("offer=machine_payment_route"), false);
+});
+
+test("a sticky comment is created once and then updated in place", async () => {
+  const github = await githubApi();
+  const eventPath = await pullEvent(7);
+  try {
+    const created = await syncStickyComment({
+      comment: true,
+      allowLoopback: true,
+      eventPath,
+      token: "test-token",
+      repository: "acme/widget",
+      apiUrl: github.url,
+      eventName: "pull_request",
+      body: renderPullRequestComment(commentReport(["bare_402"])),
+    });
+    assert.equal(created.posted, true);
+    assert.equal(created.updated, false);
+    assert.equal(created.id, 1);
+    assert.equal(github.comments.length, 1);
+    assert.equal(github.comments[0].body.includes(COMMENT_MARKER), true);
+    assert.match(github.comments[0].body, /offer=machine_payment_route/);
+    assert.equal(github.comments[0].body.includes("test-token"), false);
+    const updated = await syncStickyComment({
+      comment: true,
+      allowLoopback: true,
+      eventPath,
+      token: "test-token",
+      repository: "acme/widget",
+      apiUrl: github.url,
+      eventName: "pull_request",
+      body: renderPullRequestComment(commentReport(["llms_txt_missing"])),
+    });
+    assert.equal(updated.posted, true);
+    assert.equal(updated.updated, true);
+    assert.equal(updated.id, 1);
+    assert.equal(github.comments.length, 1);
+    assert.match(github.comments[0].body, /offer=agent_front_door/);
+    assert.match(github.comments[0].body, /\$249/);
+    assert.equal(github.comments[0].body.includes("offer=machine_payment_route"), false);
+    assert.equal(github.comments[0].body.startsWith(COMMENT_MARKER), true);
+    assert.equal(github.seen.filter((hit) => hit.method === "POST").length, 1);
+    assert.equal(github.seen.filter((hit) => hit.method === "PATCH").length, 1);
+    assert.equal(github.seen.every((hit) => hit.authorization === "Bearer test-token"), true);
+    assert.equal(github.seen.find((hit) => hit.method === "POST").path, "/repos/acme/widget/issues/7/comments");
+    assert.equal(github.seen.find((hit) => hit.method === "PATCH").path, "/repos/acme/widget/issues/comments/1");
+  } finally {
+    await github.close();
+  }
+});
+
+test("comment skips without a token, off a pull request, and without pull-requests write", async () => {
+  const site = await listen(aGrade);
+  const github = await githubApi();
+  const eventPath = await pullEvent(9);
+  const base = {
+    url: site.url,
+    allowLoopback: true,
+    checkBots: false,
+    stepSummary: false,
+  };
+  try {
+    const missing = await run({
+      ...base,
+      comment: true,
+      env: {
+        GITHUB_EVENT_NAME: "pull_request",
+        GITHUB_EVENT_PATH: eventPath,
+        GITHUB_REPOSITORY: "acme/widget",
+        GITHUB_API_URL: github.url,
+      },
+    });
+    assert.equal(missing.code, 0);
+    assert.equal(missing.report.score, 100);
+    assert.equal(missing.comment.posted, false);
+    assert.equal(missing.comment.reason, "missing_token");
+    assert.equal(github.seen.length, 0);
+
+    const push = await run({
+      ...base,
+      env: {
+        INPUT_COMMENT: "true",
+        GITHUB_TOKEN: "test-token",
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_EVENT_PATH: eventPath,
+        GITHUB_REPOSITORY: "acme/widget",
+        GITHUB_API_URL: github.url,
+      },
+    });
+    assert.equal(push.code, 0);
+    assert.equal(push.report.score, 100);
+    assert.equal(push.comment.reason, "not_pull_request");
+    assert.equal(github.seen.length, 0);
+
+    const denied = await run({
+      ...base,
+      env: {
+        INPUT_COMMENT: "true",
+        GITHUB_TOKEN: "no-write",
+        GITHUB_EVENT_NAME: "pull_request",
+        GITHUB_EVENT_PATH: eventPath,
+        GITHUB_REPOSITORY: "acme/widget",
+        GITHUB_API_URL: github.url,
+      },
+    });
+    assert.equal(denied.code, 0);
+    assert.equal(denied.report.score, 100);
+    assert.equal(denied.comment.posted, false);
+    assert.equal(denied.comment.reason, "pull_requests_write");
+    assert.equal(github.seen.length, 1);
+    assert.equal(github.seen[0].method, "GET");
+
+    const broken = await run({
+      ...base,
+      env: {
+        INPUT_COMMENT: "true",
+        GITHUB_TOKEN: "boom",
+        GITHUB_EVENT_NAME: "pull_request",
+        GITHUB_EVENT_PATH: eventPath,
+        GITHUB_REPOSITORY: "acme/widget",
+        GITHUB_API_URL: github.url,
+      },
+    });
+    assert.equal(broken.code, 0);
+    assert.equal(broken.report.score, 100);
+    assert.equal(broken.comment.reason, "request_failed");
+  } finally {
+    await site.close();
+    await github.close();
+  }
+});
+
+async function serveBareAndMcp() {
+  const tools = [{ name: "read" }, { name: "send" }];
+  const site = await listen(async (req, res, url) => {
+    if (req.method === "POST" && url.pathname === "/mcp") {
+      const message = JSON.parse(await readReqBody(req));
+      if (message.method === "initialize") {
+        res.writeHead(200, { "content-type": "application/json", "mcp-session-id": "sess-comment" });
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: {
+            protocolVersion: "2025-03-26",
+            capabilities: { tools: {} },
+            serverInfo: { name: "fixture", version: "1" },
+          },
+        }));
+        return;
+      }
+      if (message.method === "notifications/initialized") {
+        res.writeHead(202, { "content-type": "application/json" });
+        res.end("");
+        return;
+      }
+      if (message.method === "tools/list") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { tools } }));
+        return;
+      }
+    }
+    if (url.pathname === "/") {
+      res.writeHead(402, { "content-type": "text/plain" });
+      res.end("credit");
+      return;
+    }
+    aGrade(req, res, url);
+  });
+  return { site, tools, mcpUrl: new URL("/mcp", site.url).href };
+}
+
+test("a pull request run posts the audit and badge, then updates that comment", async () => {
+  const served = await serveBareAndMcp();
+  const github = await githubApi();
+  const eventPath = await pullEvent(11);
+  const env = {
+    INPUT_COMMENT: "true",
+    GITHUB_TOKEN: "test-token",
+    GITHUB_EVENT_NAME: "pull_request",
+    GITHUB_EVENT_PATH: eventPath,
+    GITHUB_REPOSITORY: "acme/widget",
+    GITHUB_API_URL: github.url,
+  };
+  try {
+    const first = await run({
+      url: served.site.url,
+      mcpUrl: served.mcpUrl,
+      allowLoopback: true,
+      checkBots: false,
+      stepSummary: false,
+      env,
+    });
+    const budget = summarizeTools(served.tools);
+    assert.equal(first.code, 0);
+    assert.equal(first.report.score, 100);
+    assert.equal(first.report.failingChecks.includes("bare_402"), true);
+    assert.equal(first.report.checks.find((item) => item.id === "llms_txt").pass, true);
+    assert.equal(first.comment.posted, true);
+    assert.equal(first.comment.updated, false);
+    assert.equal(github.comments.length, 1);
+    const body = github.comments[0].body;
+    assert.equal(body, renderPullRequestComment(first.report));
+    assert.equal(body.startsWith(COMMENT_MARKER), true);
+    assert.match(body, /\| llms\.txt \| pass \|/);
+    assert.match(body, /\| Bare HTTP 402 \| fail \|/);
+    assert.match(body, /offer=machine_payment_route/);
+    assert.match(body, /\(\$499\)/);
+    assert.match(body, /src=wire-check/);
+    assert.match(body, new RegExp(`mcp-budget-badge\\.svg\\?tools=${budget.tool_count}&write=${budget.write_tool_count}&tokens=${budget.estimated_tokens}`));
+    assert.match(body, /\| Estimated tokens \|/);
+    assert.match(body, /\| Tools \| 2 \|/);
+    assert.match(body, /\| Write tools \| 1 \|/);
+    assert.equal(body.includes("\u2014"), false);
+    assert.equal(body.includes("test-token"), false);
+
+    const second = await run({
+      url: served.site.url,
+      mcpUrl: served.mcpUrl,
+      allowLoopback: true,
+      checkBots: false,
+      stepSummary: false,
+      env,
+    });
+    assert.equal(second.code, 0);
+    assert.equal(second.comment.posted, true);
+    assert.equal(second.comment.updated, true);
+    assert.equal(second.comment.id, first.comment.id);
+    assert.equal(github.comments.length, 1);
+    assert.equal(github.comments[0].body.startsWith(COMMENT_MARKER), true);
+    assert.equal(github.seen.filter((hit) => hit.method === "POST").length, 1);
+    assert.equal(github.seen.filter((hit) => hit.method === "PATCH").length, 1);
+  } finally {
+    await served.site.close();
+    await github.close();
+  }
+});
+
+test("an omitted comment input stays quiet and keeps the previous outputs", async () => {
+  const served = await serveMcp("json", [{ name: "read" }, { name: "create" }]);
+  const github = await githubApi();
+  const eventPath = await pullEvent(4);
+  const dir = await mkdtemp(path.join(tmpdir(), "wire-check-quiet-"));
+  const outputPath = path.join(dir, "output.txt");
+  const env = {
+    GITHUB_TOKEN: "test-token",
+    GITHUB_EVENT_NAME: "pull_request",
+    GITHUB_EVENT_PATH: eventPath,
+    GITHUB_REPOSITORY: "acme/widget",
+    GITHUB_API_URL: github.url,
+  };
+  try {
+    const quiet = await run({
+      url: served.site.url,
+      mcpUrl: served.mcpUrl,
+      allowLoopback: true,
+      checkBots: false,
+      stepSummary: false,
+      outputPath,
+      env,
+    });
+    assert.equal(quiet.code, 0);
+    assert.equal(quiet.comment.reason, "comment_disabled");
+    assert.equal(quiet.report.score, 100);
+    assert.equal(quiet.report.mcpBudget.tool_count, 2);
+    assert.equal(quiet.report.mcpBudget.write_tool_count, 1);
+    assert.equal(github.seen.length, 0);
+    const output = parseMcpOutput(await readFile(outputPath, "utf8"));
+    assert.equal(output.badge, quiet.report.mcpBudget.badge_url);
+    assert.equal(output.comment, quiet.report.mcpBudget.pr_comment_markdown.replace(/\n$/, ""));
+    assert.match(output.comment, /mcp-budget-badge\.svg\?tools=2&write=1&tokens=/);
+    assert.equal(output.comment.includes(COMMENT_MARKER), false);
+
+    const explicit = await run({
+      url: served.site.url,
+      allowLoopback: true,
+      checkBots: false,
+      stepSummary: false,
+      comment: "false",
+      env,
+    });
+    assert.equal(explicit.code, 0);
+    assert.equal(explicit.comment.reason, "comment_disabled");
+    assert.equal(explicit.report.mcpBudget, undefined);
+    assert.equal(github.seen.length, 0);
+  } finally {
+    await served.site.close();
+    await github.close();
+  }
 });

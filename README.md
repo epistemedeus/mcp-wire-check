@@ -2,6 +2,8 @@
 
 [![SameDayDesk Wire score for agents.samedaydesk.com](https://samedaydesk.com/api/wire-repair/badge.svg?url=https%3A%2F%2Fagents.samedaydesk.com)](https://samedaydesk.com)
 
+[![MCP Tool Budget](https://api.neomorphic.io/api/lab/v1/mcp-budget-badge.svg?url=https%3A%2F%2Fagents.samedaydesk.com%2Fmcp%2Fcompact)](https://api.neomorphic.io/api/lab/v1/mcp-budget?url=https%3A%2F%2Fagents.samedaydesk.com%2Fmcp%2Fcompact)
+
 Zero-dependency Node 22 GitHub Action. It scores one public HTTPS URL from 0 to 100 and writes a grade from A to F. That audit sends GET only. It does not send cookies or authorization headers. Set `mcp-url` to also measure an MCP `tools/list`. That probe sends `initialize`, the initialized notification, and `tools/list`. It does not send cookies, tokens, or `tools/call`.
 
 The Marketplace listing stays under the name `MCP wire check`, which is the name already published at [github.com/marketplace/actions/mcp-wire-check](https://github.com/marketplace/actions/mcp-wire-check). [Wire Check lab](https://neomorphic.io/lab/wire-check). [SameDayDesk](https://samedaydesk.com).
@@ -24,9 +26,9 @@ Release `v0.1.0` is still the published action. It runs the Python `initialize` 
 
 Grades: A at 90, B at 80, C at 70, D at 60, F below 60. `fail-below: 0` records the score and does not fail the step. A refused URL exits 2 and does not send the request.
 
-The runner measures `/llms.txt` in bytes. HTTP 200 over 100,000 bytes is context-bloat: keep `/llms.txt` as a compact index under 100 KB and put verbose docs at `/llms-full.txt`. That failure subtracts 15 points from the score. The repair is the same discovery line as a missing file, One line for your customers' AI. `/llms.txt` is the only read that follows redirects, and only `301`, `302`, `307`, and `308`, at most 3 times. A redirect to a private, loopback, metadata, or non-http(s) target is refused before a socket opens. Origin, bot, card, catalog, and payment reads do not follow redirects.
+The runner measures `/llms.txt` in bytes. HTTP 200 over 100,000 bytes is context-bloat: keep `/llms.txt` as a compact index under 100 KB and put verbose docs at `/llms-full.txt`. That failure subtracts 15 points from the score. The repair is Hand one job to AI, 149 USD. `/llms.txt` is the only read that follows redirects, and only `301`, `302`, `307`, and `308`, at most 3 times. A redirect to a private, loopback, metadata, or non-http(s) target is refused before a socket opens. Origin, bot, card, catalog, and payment reads do not follow redirects.
 
-A bare HTTP 402 is not a price. Do not sign it. `bare_402` does not add a repair and does not change the published prices. The 499 USD repair stays for a `PAYMENT-REQUIRED` header that exists and is wrong. The runner does not measure payment-header byte length. Use the diagnosis URL for the 499 USD header and CORS case.
+A bare HTTP 402 has no `PAYMENT-REQUIRED` header, no `WWW-Authenticate` payment challenge, and no JSON payment requirements body. Do not sign that response. The comment maps `bare_402` to Get paid by AI agents, 499 USD. The runner does not measure payment-header byte length. Use the diagnosis URL when a payment header is present and over the byte budget, when CORS omits that header, or when the Bazaar extension is missing (999 USD).
 
 ## Repairs
 
@@ -34,10 +36,12 @@ The step summary links to `https://samedaydesk.com/api/wire-repair/diagnose?url=
 
 | Signal | Repair | Price | Checkout |
 | --- | --- | --- | --- |
-| GPTBot, ClaudeBot, or PerplexityBot HTTP 403 | Hand one job to AI | 149 USD | https://samedaydesk.com/checkout?offer=agent_workflow |
-| Missing card, missing or oversized `llms.txt`, or HTTP 404 or 5xx | One line for your customers' AI | 249 USD | https://samedaydesk.com/care/buy?offer=agent_front_door |
+| GPTBot, ClaudeBot, or PerplexityBot HTTP 403, a missing agent card, or `/llms.txt` over 100,000 bytes | Hand one job to AI | 149 USD | https://samedaydesk.com/checkout?offer=agent_workflow |
+| Missing `/llms.txt`, missing MCP server card, missing AI catalog, or HTTP 404 or 5xx | One line for your customers' AI | 249 USD | https://samedaydesk.com/care/buy?offer=agent_front_door |
 | HTTP 401 or a sign-in wall | Put your app inside ChatGPT and Claude | 349 USD | https://samedaydesk.com/checkout?offer=agent_mcp_server |
-| `PAYMENT-REQUIRED` over 6500 bytes, a header block over 8192 bytes, or that header missing from `Access-Control-Expose-Headers` | Get paid by AI agents | 499 USD | https://samedaydesk.com/care/buy?offer=machine_payment_route |
+| Bare HTTP 402, a `PAYMENT-REQUIRED` header over 6500 bytes, a header block over 8192 bytes, or that header missing from `Access-Control-Expose-Headers` | Get paid by AI agents | 499 USD | https://samedaydesk.com/care/buy?offer=machine_payment_route |
+| Payment challenge without the Bazaar extension | A shop AI agents can buy from | 999 USD | https://samedaydesk.com/care/buy?offer=agent_storefront |
+| Every check passed | Keep it working | 100 USD a month | https://samedaydesk.com/care/buy?offer=keep_it_working |
 
 ## Use
 
@@ -68,6 +72,18 @@ Example badge for 3 tools, 0 write tools, and 850 tokens:
 
 Tag `v0.1.0` does not read `mcp-url`. Use `@main` until the `v1.0.0` release, then pin that tag.
 
+## Pull request comment
+
+`comment` defaults to false, so a workflow that omits it stays quiet. On a pull request, these three lines post one comment and update that same comment on the next run. The sticky marker is `<!-- mcp-wire-check -->`. The job needs `pull-requests: write`. A missing token, a workflow that is not a `pull_request`, or a token without that permission skips the comment and does not fail the job.
+
+```yaml
+url: https://example.com
+mcp-url: https://example.com/mcp
+comment: "true"
+```
+
+The comment is an audit table for `llms.txt`, `bare_402`, and the other wire checks. Each failing row links the published SameDayDesk repair above. A clean run links Keep it working at $100/mo. When `mcp-url` is set, the same comment embeds the MCP Budget badge and the token breakdown. Every comment also links the leaderboard at `https://neomorphic.io/lab/leaderboard/?src=wire-check`. `pr_comment_markdown` remains the MCP Budget block on its own, for a workflow that still wants to post that block itself.
+
 ```yaml
 name: wire
 
@@ -88,17 +104,11 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 22
-      - id: wire
-        uses: epistemedeus/mcp-wire-check@main
+      - uses: epistemedeus/mcp-wire-check@main
         with:
           url: https://example.com
           mcp-url: https://example.com/mcp
-      - name: Comment the MCP Budget badge
-        if: github.event_name == 'pull_request' && steps.wire.outputs.mcp_badge_url != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BODY: ${{ steps.wire.outputs.pr_comment_markdown }}
-        run: gh pr comment "${{ github.event.pull_request.number }}" --body "$BODY"
+          comment: "true"
 ```
 
 `https://example.com` and `https://example.com/mcp` are placeholders. `pr_comment_markdown` looks like this:
