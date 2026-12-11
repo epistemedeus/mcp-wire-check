@@ -18,6 +18,16 @@ const LLMS_BYTE_BUDGET = 100000;
 const LLMS_OVERSIZE_PENALTY = 15;
 const DISCOVERY_REPAIR_URL = "https://samedaydesk.com/care/buy?offer=agent_front_door";
 const DEFAULT_TIMEOUT_MS = 8000;
+const MCP_MAX_BODY_BYTES = 1024 * 1024;
+const MCP_PROTOCOL_VERSION = "2025-03-26";
+const MCP_ACCEPT = "application/json, text/event-stream";
+const MCP_BADGE_SVG = "https://api.neomorphic.io/api/lab/v1/mcp-budget-badge.svg";
+const MCP_AUDIT_URL = "https://api.neomorphic.io/api/lab/v1/mcp-budget";
+const APIFY_MCP_BUDGET_URL = "https://apify.com/epistemedeus/mcp-tool-budget";
+const WRITE_TOOL_NAME_RE = /(^|[_-])(create|update|delete|send|post|put|patch|remove|charge|pay)($|[_-])/i;
+const MCP_PROTOCOL_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MCP_SESSION_RE = /^[A-Za-z0-9._~-]{1,200}$/;
+const SENSITIVE_QUERY_KEY = /(?:^|[-_.])(api[-_.]?key|access[-_.]?token|auth|authorization|credential|password|secret|token)(?:$|[-_.])/i;
 const POINTS = {
   origin: 15,
   ai_bots: 25,
@@ -789,20 +799,383 @@ function allowLoopbackFrom(options, env) {
     && env.NODE_TEST_CONTEXT.length > 0;
 }
 
+export function isWriteToolName(name) {
+  WRITE_TOOL_NAME_RE.lastIndex = 0;
+  return WRITE_TOOL_NAME_RE.test(String(name ?? ""));
+}
+
+export function budgetGrade(tokens) {
+  const value = Number(tokens);
+  const safe = Number.isFinite(value) ? Math.max(0, Math.ceil(value)) : 0;
+  if (safe <= 1500) return "compact";
+  if (safe <= 4000) return "lean";
+  if (safe <= 10000) return "heavy";
+  return "bloated";
+}
+
+export function summarizeTools(tools) {
+  if (!Array.isArray(tools)) return null;
+  const payload = JSON.stringify(tools);
+  const payloadBytes = Buffer.byteLength(payload);
+  const estimatedTokens = Math.ceil(payloadBytes / 4);
+  let writeToolCount = 0;
+  for (const tool of tools) {
+    const name = tool && typeof tool.name === "string" ? tool.name : "";
+    if (isWriteToolName(name)) writeToolCount += 1;
+  }
+  return {
+    tool_count: tools.length,
+    write_tool_count: writeToolCount,
+    payload_bytes: payloadBytes,
+    estimated_tokens: estimatedTokens,
+    grade: budgetGrade(estimatedTokens),
+  };
+}
+
+export function mcpBadgeUrl(summary) {
+  return `${MCP_BADGE_SVG}?tools=${summary.tool_count}&write=${summary.write_tool_count}&tokens=${summary.estimated_tokens}`;
+}
+
+export function mcpAuditUrl(serverUrl) {
+  return `${MCP_AUDIT_URL}?url=${encodeURIComponent(serverUrl)}`;
+}
+
+function cellText(value) {
+  return String(value).replace(/\|/g, "%7C").replace(/`/g, "'").replace(/\s+/g, " ");
+}
+
+export function renderMcpComment(budget) {
+  const audit = mcpAuditUrl(budget.url);
+  const server = cellText(budget.url);
+  if (!budget.ok) {
+    return [
+      "## MCP Budget",
+      "",
+      budget.detail || "The server did not return a tool list.",
+      "",
+      "| | |",
+      "| --- | --- |",
+      `| Server | \`${server}\` |`,
+      "",
+      `[Live audit](${audit})`,
+      "",
+      `[MCP tool budget actor](${APIFY_MCP_BUDGET_URL})`,
+      "",
+    ].join("\n");
+  }
+  const badge = `[![MCP Tool Budget](${budget.badge_url})](${audit})`;
+  return [
+    "## MCP Budget",
+    "",
+    badge,
+    "",
+    "| | |",
+    "| --- | --- |",
+    `| Server | \`${server}\` |`,
+    `| Tools | ${budget.tool_count} |`,
+    `| Write tools | ${budget.write_tool_count} |`,
+    `| Estimated tokens | ${budget.estimated_tokens} |`,
+    `| Grade | ${budget.grade} |`,
+    "",
+    "Write tools are a name match for create, update, delete, send, post, put, patch, remove, charge, or pay. A match is a hint, not proof of a write.",
+    "",
+    `[Live audit](${audit})`,
+    "",
+    `[MCP tool budget actor](${APIFY_MCP_BUDGET_URL})`,
+    "",
+  ].join("\n");
+}
+
+function failedBudget(url, detail) {
+  const budget = { ok: false, url, detail };
+  budget.pr_comment_markdown = renderMcpComment(budget);
+  return budget;
+}
+
+function parseJsonObject(text) {
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === "object") return parsed;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function parseSseMessages(text) {
+  const messages = [];
+  for (const block of String(text || "").split(/\r?\n\r?\n/)) {
+    const data = [];
+    for (const line of block.split(/\r?\n/)) {
+      if (!line || line.startsWith(":")) continue;
+      if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+    }
+    if (!data.length) continue;
+    const payload = data.join("\n").trim();
+    if (!payload || payload === "[DONE]") continue;
+    const parsed = parseJsonObject(payload);
+    if (parsed) messages.push(parsed);
+  }
+  return messages;
+}
+
+export function parseMcpMessages(contentType, raw) {
+  const text = Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw ?? "");
+  const type = String(contentType || "").toLowerCase();
+  if (type.includes("text/event-stream")) return parseSseMessages(text);
+  if (type.includes("json")) {
+    const parsed = parseJsonObject(text);
+    return parsed ? [parsed] : [];
+  }
+  const parsed = parseJsonObject(text);
+  if (parsed) return [parsed];
+  return parseSseMessages(text);
+}
+
+export function rpcResult(messages, id) {
+  const rows = Array.isArray(messages) ? messages : [];
+  for (const message of rows) {
+    if (!message || typeof message !== "object" || Array.isArray(message)) continue;
+    if (String(message.id) !== String(id)) continue;
+    if (message.error) return { error: message.error };
+    if (message.result && typeof message.result === "object" && !Array.isArray(message.result)) {
+      return { result: message.result };
+    }
+  }
+  for (const message of rows) {
+    if (!message || typeof message !== "object" || Array.isArray(message)) continue;
+    if (message.result && typeof message.result === "object" && Array.isArray(message.result.tools)) {
+      return { result: message.result };
+    }
+  }
+  return null;
+}
+
+function cleanSession(value) {
+  const text = String(value || "").trim();
+  return MCP_SESSION_RE.test(text) ? text : "";
+}
+
+function rpcBody(method, id, params) {
+  const payload = { jsonrpc: "2.0", method };
+  if (id !== undefined) payload.id = id;
+  if (params !== undefined) payload.params = params;
+  return JSON.stringify(payload);
+}
+
+function nodeMcpPost(target, bodyText, headers, timeoutMs, maxBytes) {
+  const timeout = timeoutMs || DEFAULT_TIMEOUT_MS;
+  const cap = maxBytes || MCP_MAX_BODY_BYTES;
+  const lib = target.protocol === "https:" ? https : http;
+  const payload = Buffer.from(bodyText, "utf8");
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    const req = lib.request({
+      host: target.address,
+      port: target.port,
+      method: "POST",
+      path: `${target.pathname}${target.search}`,
+      servername: target.protocol === "https:" ? target.sni : undefined,
+      headers: {
+        "User-Agent": "mcp-wire-check/1.0",
+        ...headers,
+        Host: target.hostHeader,
+        "Content-Length": String(payload.length),
+        Connection: "close",
+        "Accept-Encoding": "identity",
+      },
+      rejectUnauthorized: true,
+      timeout,
+    }, (res) => {
+      const chunks = [];
+      let received = 0;
+      let closed = false;
+      const declared = contentLengthHeader(flattenHeaders(res.headers));
+      const finishBody = (reason) => {
+        if (closed) return;
+        closed = true;
+        const truncated = reason === "cap";
+        finish({
+          status: res.statusCode || 0,
+          headers: flattenHeaders(res.headers),
+          body: truncated ? "" : Buffer.concat(chunks).toString("utf8"),
+          byteLength: truncated && declared != null && declared >= received ? declared : received,
+          truncated,
+          timeout: false,
+        });
+      };
+      if (declared != null && declared > cap) {
+        finishBody("cap");
+        res.pause();
+        req.destroy();
+        return;
+      }
+      res.on("data", (chunk) => {
+        if (closed) return;
+        received += chunk.length;
+        if (received > cap) {
+          finishBody("cap");
+          res.pause();
+          req.destroy();
+          return;
+        }
+        chunks.push(Buffer.from(chunk));
+      });
+      res.on("end", () => finishBody("end"));
+      res.on("error", () => finishBody("error"));
+    });
+    req.on("timeout", () => {
+      req.destroy();
+      finish({ status: 0, headers: {}, body: "", byteLength: 0, truncated: false, timeout: true });
+    });
+    req.on("error", () => {
+      finish({ status: 0, headers: {}, body: "", byteLength: 0, truncated: false, timeout: false });
+    });
+    req.write(payload);
+    req.end();
+  });
+}
+
+async function mcpExchange(target, method, id, params, session, protocol, options) {
+  const body = rpcBody(method, id, params);
+  const headers = {
+    Accept: MCP_ACCEPT,
+    "Content-Type": "application/json",
+    "mcp-protocol-version": protocol,
+  };
+  if (session) headers["mcp-session-id"] = session;
+  return nodeMcpPost(target, body, headers, options.timeoutMs, options.maxBodyBytes);
+}
+
+function rpcFromResponse(response, id) {
+  if (!response || response.timeout || response.truncated) return null;
+  if (response.status < 200 || response.status >= 300) return null;
+  const messages = parseMcpMessages(response.headers?.["content-type"], response.body);
+  const parsed = rpcResult(messages, id);
+  if (!parsed || parsed.error || !parsed.result) return null;
+  return parsed.result;
+}
+
+async function readMcpBudget(target, options) {
+  const initResponse = await mcpExchange(target, "initialize", 1, {
+    protocolVersion: MCP_PROTOCOL_VERSION,
+    capabilities: {},
+    clientInfo: { name: "mcp-wire-check", version: "1.0.0" },
+  }, "", MCP_PROTOCOL_VERSION, options);
+  const initResult = rpcFromResponse(initResponse, 1);
+  if (!initResult) return failedBudget(target.href, "The server did not accept initialize.");
+  const agreed = typeof initResult.protocolVersion === "string" && MCP_PROTOCOL_RE.test(initResult.protocolVersion)
+    ? initResult.protocolVersion
+    : MCP_PROTOCOL_VERSION;
+  const session = cleanSession(initResponse.headers?.["mcp-session-id"]);
+  await mcpExchange(target, "notifications/initialized", undefined, {}, session, agreed, options);
+  const listed = await mcpExchange(target, "tools/list", 2, {}, session, agreed, options);
+  const listResult = rpcFromResponse(listed, 2);
+  if (!listResult || !Array.isArray(listResult.tools)) {
+    return failedBudget(target.href, "The server did not return a tool list.");
+  }
+  const summary = summarizeTools(listResult.tools);
+  if (!summary) return failedBudget(target.href, "The server did not return a tool list.");
+  const budget = {
+    ok: true,
+    url: target.href,
+    ...summary,
+    badge_url: mcpBadgeUrl(summary),
+  };
+  budget.pr_comment_markdown = renderMcpComment(budget);
+  return budget;
+}
+
+function rejectSensitiveMcpQuery(urlString) {
+  let url;
+  try {
+    url = new URL(String(urlString).trim());
+  } catch {
+    return;
+  }
+  for (const key of url.searchParams.keys()) {
+    if (SENSITIVE_QUERY_KEY.test(key)) throw new ProbeError("ssrf_blocked", "credentials");
+  }
+}
+
+export async function probeMcpBudget(url, options = {}) {
+  rejectSensitiveMcpQuery(url);
+  const target = await pinTarget(url, options);
+  try {
+    return await readMcpBudget(target, options);
+  } catch (error) {
+    if (error instanceof ProbeError) throw error;
+    return failedBudget(target.href, "The server did not return a tool list.");
+  }
+}
+
+export function parseMcpUrlArg(argv) {
+  const args = Array.isArray(argv) ? argv : [];
+  let value;
+  let found = false;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === "--mcp-url") {
+      const next = args[index + 1];
+      if (!next || next.startsWith("-")) throw new ProbeError("invalid_input", "mcp-url");
+      value = next;
+      found = true;
+      index += 1;
+    } else if (arg.startsWith("--mcp-url=")) {
+      value = arg.slice("--mcp-url=".length);
+      if (!value) throw new ProbeError("invalid_input", "mcp-url");
+      found = true;
+    }
+  }
+  return found ? value : undefined;
+}
+
+function renderRunSummary(report) {
+  const wire = renderSummary(report);
+  const extra = report.mcpBudget?.pr_comment_markdown;
+  if (!extra) return wire;
+  return wire + (extra.endsWith("\n") ? extra : `${extra}\n`);
+}
+
 function writeOutput(file, report) {
   if (!file) return;
   let delim = `WIREJSON_${randomBytes(8).toString("hex")}`;
   const json = JSON.stringify(report);
   if (json.includes(delim)) delim = `WIREJSON_${randomBytes(16).toString("hex")}`;
-  appendFileSync(file, [
+  const lines = [
     `score=${report.score}`,
     `grade=${report.grade}`,
     `failing-checks=${report.failingChecks.join(",")}`,
     `report-json<<${delim}`,
     json,
     delim,
-    "",
-  ].join("\n"));
+  ];
+  const budget = report.mcpBudget;
+  if (budget) {
+    if (budget.ok) {
+      lines.push(
+        `mcp_tool_count=${budget.tool_count}`,
+        `mcp_write_tool_count=${budget.write_tool_count}`,
+        `mcp_estimated_tokens=${budget.estimated_tokens}`,
+        `mcp_grade=${budget.grade}`,
+        `mcp_badge_url=${budget.badge_url}`,
+      );
+    }
+    const comment = String(budget.pr_comment_markdown || "").replace(/\n$/, "");
+    if (comment) {
+      let marker = `MCPMD_${randomBytes(8).toString("hex")}`;
+      if (comment.includes(marker)) marker = `MCPMD_${randomBytes(16).toString("hex")}`;
+      lines.push(`pr_comment_markdown<<${marker}`, comment, marker);
+    }
+  }
+  lines.push("");
+  appendFileSync(file, lines.join("\n"));
 }
 
 export async function run(options = {}) {
@@ -816,24 +1189,38 @@ export async function run(options = {}) {
     );
     const url = String(options.url !== undefined ? options.url : (env.INPUT_URL || "")).trim();
     if (!url) throw new ProbeError("invalid_input", "url");
-    const report = await audit(url, {
+    const mcpUrl = String(options.mcpUrl !== undefined ? options.mcpUrl : (env.INPUT_MCP_URL || "")).trim();
+    const probeOptions = {
       allowLoopback: allowLoopbackFrom(options, env),
       resolve: options.resolve,
       requestImpl: options.requestImpl,
       timeoutMs: options.timeoutMs,
       dnsTimeoutMs: options.dnsTimeoutMs,
+      maxBodyBytes: options.maxBodyBytes,
       checkBots,
-    });
+    };
+    if (mcpUrl) {
+      rejectSensitiveMcpQuery(mcpUrl);
+      await pinTarget(mcpUrl, probeOptions);
+    }
+    const report = await audit(url, probeOptions);
+    if (mcpUrl) report.mcpBudget = await probeMcpBudget(mcpUrl, probeOptions);
     const outputPath = options.outputPath !== undefined ? options.outputPath : env.GITHUB_OUTPUT;
     const summaryPath = options.summaryPath !== undefined ? options.summaryPath : env.GITHUB_STEP_SUMMARY;
     writeOutput(outputPath, report);
     if (stepSummary) {
-      const markdown = renderSummary(report);
+      const markdown = renderRunSummary(report);
       if (summaryPath) appendFileSync(summaryPath, markdown.endsWith("\n") ? markdown : `${markdown}\n`);
       else console.log(markdown);
     }
     const code = report.score < failBelow ? 1 : 0;
     console.log(`Wire Score ${report.score}/100 grade ${report.grade}`);
+    if (report.mcpBudget?.ok) {
+      const budget = report.mcpBudget;
+      console.log(`MCP Budget ${budget.tool_count} tools, ${budget.write_tool_count} write, ${budget.estimated_tokens} tokens, ${budget.grade}`);
+    } else if (report.mcpBudget) {
+      console.log("MCP Budget unavailable");
+    }
     if (code === 1) console.log(`::error::Wire Score ${report.score} is below the fail-below threshold`);
     return { code, report };
   } catch (error) {
@@ -855,6 +1242,16 @@ function invokedDirectly() {
 }
 
 if (invokedDirectly()) {
-  const result = await run();
+  let mcpUrl;
+  try {
+    mcpUrl = parseMcpUrlArg(process.argv.slice(2));
+  } catch (error) {
+    const code = error instanceof ProbeError ? error.code : "probe_failed";
+    const reason = error instanceof ProbeError ? error.reason : "probe_failed";
+    console.error(`${code}: ${reason}`);
+    console.log(`::error::${code}: ${reason}`);
+    process.exit(2);
+  }
+  const result = await run(mcpUrl === undefined ? {} : { mcpUrl });
   process.exit(result.code);
 }

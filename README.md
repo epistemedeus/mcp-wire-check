@@ -2,7 +2,7 @@
 
 [![SameDayDesk Wire score for agents.samedaydesk.com](https://samedaydesk.com/api/wire-repair/badge.svg?url=https%3A%2F%2Fagents.samedaydesk.com)](https://samedaydesk.com)
 
-Zero-dependency Node 22 GitHub Action. It scores one public HTTPS URL from 0 to 100 and writes a grade from A to F. It sends GET only. It does not send cookies, authorization headers, or a request body.
+Zero-dependency Node 22 GitHub Action. It scores one public HTTPS URL from 0 to 100 and writes a grade from A to F. That audit sends GET only. It does not send cookies or authorization headers. Set `mcp-url` to also measure an MCP `tools/list`. That probe sends `initialize`, the initialized notification, and `tools/list`. It does not send cookies, tokens, or `tools/call`.
 
 The Marketplace listing stays under the name `MCP wire check`, which is the name already published at [github.com/marketplace/actions/mcp-wire-check](https://github.com/marketplace/actions/mcp-wire-check). [Wire Check lab](https://neomorphic.io/lab/wire-check). [SameDayDesk](https://samedaydesk.com).
 
@@ -53,6 +53,67 @@ After a `v1.0.0` Marketplace release, pin that tag:
 `https://example.com` is a placeholder. The runner needs Node 22 on `PATH`. `ubuntu-24.04` with `actions/setup-node` at Node 22 provides it.
 
 Until that tag exists, `epistemedeus/mcp-wire-check@v0.1.0` is the Python checker from the published release. Do not point a workflow at `@main` for the old inputs (`protocol_version`, `timeout_seconds`, `max_pages`, `strict`, `units_url`, `report_to_commons`). This root action does not accept them.
+
+## MCP Budget badge
+
+`mcp-url` is optional. Omit it and the score, grade, and checks stay the same. When you set it, the action posts MCP `initialize`, the initialized notification, and `tools/list` (JSON or SSE `data:` frames), counts tools, and counts write-shaped names. Estimated tokens are the UTF-8 size of the tool list divided by 4, rounded up.
+
+Grades: `compact` at 1500 tokens or fewer, `lean` at 4000 or fewer, `heavy` at 10000 or fewer, `bloated` above that. Write tools match a name segment: create, update, delete, send, post, put, patch, remove, charge, or pay. A match is a hint, not proof of a write.
+
+Outputs: `mcp_tool_count`, `mcp_write_tool_count`, `mcp_estimated_tokens`, `mcp_grade`, `mcp_badge_url`, and `pr_comment_markdown`. On GitHub Actions the same Markdown is appended to the step summary. The badge image is ready to embed. It loads from `api.neomorphic.io` using those counts, and the image links to the live audit.
+
+Example badge for 3 tools, 0 write tools, and 850 tokens:
+
+[![MCP Tool Budget](https://api.neomorphic.io/api/lab/v1/mcp-budget-badge.svg?tools=3&write=0&tokens=850)](https://api.neomorphic.io/api/lab/v1/mcp-budget?url=https%3A%2F%2Fexample.com%2Fmcp)
+
+Tag `v0.1.0` does not read `mcp-url`. Use `@main` until the `v1.0.0` release, then pin that tag.
+
+```yaml
+name: wire
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 22
+      - id: wire
+        uses: epistemedeus/mcp-wire-check@main
+        with:
+          url: https://example.com
+          mcp-url: https://example.com/mcp
+      - name: Comment the MCP Budget badge
+        if: github.event_name == 'pull_request' && steps.wire.outputs.mcp_badge_url != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BODY: ${{ steps.wire.outputs.pr_comment_markdown }}
+        run: gh pr comment "${{ github.event.pull_request.number }}" --body "$BODY"
+```
+
+`https://example.com` and `https://example.com/mcp` are placeholders. `pr_comment_markdown` looks like this:
+
+```markdown
+[![MCP Tool Budget](https://api.neomorphic.io/api/lab/v1/mcp-budget-badge.svg?tools=3&write=0&tokens=850)](https://api.neomorphic.io/api/lab/v1/mcp-budget?url=https%3A%2F%2Fexample.com%2Fmcp)
+```
+
+The image link opens the live audit. The comment also links the [MCP tool budget actor](https://apify.com/epistemedeus/mcp-tool-budget).
+
+Local run, with the same URL audit the action requires:
+
+```bash
+INPUT_URL=https://example.com node run.mjs --mcp-url https://example.com/mcp
+```
 
 Badge for any public host, with the host URL encoded in `url`:
 

@@ -1,12 +1,12 @@
 name: MCP wire check
-description: Read-only public HTTPS wire score for AI bot access, discovery files, and x402 or MPP payment signals.
+description: Read-only public HTTPS wire score for AI bot access, discovery files, and x402 or MPP payment signals, plus an optional MCP tools/list budget badge.
 author: SameDayDesk
 branding:
   icon: shield
   color: blue
 inputs:
   url:
-    description: Public HTTPS URL to audit. The action sends GET only and does not send cookies or tokens.
+    description: Public HTTPS URL to audit. This check sends GET only and does not send cookies or tokens.
     required: true
   fail-below:
     description: Fail the step when the Wire Score is below this 0-100 threshold. 0 does not fail on score.
@@ -20,6 +20,9 @@ inputs:
     description: Write the Markdown report to the GitHub step summary when true.
     required: false
     default: "true"
+  mcp-url:
+    description: Optional public MCP URL. When set, sends initialize, the initialized notification, and tools/list, then writes an MCP Budget badge. No cookies, tokens, or tools/call.
+    required: false
 outputs:
   score:
     description: Wire Score from 0 to 100.
@@ -33,6 +36,24 @@ outputs:
   report-json:
     description: JSON report without response bodies, cookies, or authorization headers.
     value: ${{ steps.check.outputs.report-json }}
+  mcp_tool_count:
+    description: Tools returned by tools/list. Empty when mcp-url is omitted or the probe does not return a list.
+    value: ${{ steps.check.outputs.mcp_tool_count }}
+  mcp_write_tool_count:
+    description: Tools whose names match a write-shaped segment. Empty when mcp-url is omitted or the probe does not return a list.
+    value: ${{ steps.check.outputs.mcp_write_tool_count }}
+  mcp_estimated_tokens:
+    description: Tool list UTF-8 byte size divided by 4, rounded up. Empty when mcp-url is omitted or the probe does not return a list.
+    value: ${{ steps.check.outputs.mcp_estimated_tokens }}
+  mcp_grade:
+    description: compact, lean, heavy, or bloated. Empty when mcp-url is omitted or the probe does not return a list.
+    value: ${{ steps.check.outputs.mcp_grade }}
+  mcp_badge_url:
+    description: Instant MCP Budget SVG URL. Empty when mcp-url is omitted or the probe does not return a list.
+    value: ${{ steps.check.outputs.mcp_badge_url }}
+  pr_comment_markdown:
+    description: Markdown table and badge for a pull request comment. Empty when mcp-url is omitted.
+    value: ${{ steps.check.outputs.pr_comment_markdown }}
 runs:
   using: composite
   steps:
@@ -43,4 +64,5 @@ runs:
         INPUT_FAIL_BELOW: ${{ inputs.fail-below }}
         INPUT_CHECK_BOTS: ${{ inputs.check-bots }}
         INPUT_GITHUB_STEP_SUMMARY: ${{ inputs.github-step-summary }}
+        INPUT_MCP_URL: ${{ inputs.mcp-url }}
       run: node ${{ github.action_path }}/run.mjs
