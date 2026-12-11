@@ -15,6 +15,7 @@ Release `v0.1.0` is still the published action. It runs the Python `initialize` 
 | Origin | 15 | Browser GET returns HTTP 2xx, or HTTP 402 |
 | AI bots | 25 | GPTBot, ClaudeBot, and PerplexityBot are allowed. A Cloudflare or WAF HTTP 403 fails this check. |
 | llms.txt | 15 | `/llms.txt` returns non-empty text |
+| llms.txt size | 0, or -15 | HTTP 200 at or under 100,000 bytes. A larger file fails `llms_txt_oversized` and subtracts 15. A missing file stays on `llms_txt`. |
 | MCP server card | 15 | `/.well-known/mcp/server-card.json` returns a JSON object |
 | AI catalog | 10 | `/.well-known/ai-catalog.json` returns a JSON object |
 | A2A agent card | 10 | `/.well-known/agent-card.json` returns a JSON object |
@@ -22,7 +23,7 @@ Release `v0.1.0` is still the published action. It runs the Python `initialize` 
 
 Grades: A at 90, B at 80, C at 70, D at 60, F below 60. `fail-below: 0` records the score and does not fail the step. A refused URL exits 2 and does not send the request.
 
-The runner does not measure payment-header byte length. Use the diagnosis URL for the 499 USD header and CORS case.
+The runner measures `/llms.txt` in bytes. HTTP 200 over 100,000 bytes is context-bloat: keep `/llms.txt` as a compact index under 100 KB and put verbose docs at `/llms-full.txt`. That failure subtracts 15 points from the score. The repair is the same discovery line as a missing file, One line for your customers' AI. The runner does not measure payment-header byte length. Use the diagnosis URL for the 499 USD header and CORS case.
 
 ## Repairs
 
@@ -31,7 +32,7 @@ The step summary links to `https://samedaydesk.com/api/wire-repair/diagnose?url=
 | Signal | Repair | Price | Checkout |
 | --- | --- | --- | --- |
 | GPTBot, ClaudeBot, or PerplexityBot HTTP 403 | Hand one job to AI | 149 USD | https://samedaydesk.com/checkout?offer=agent_workflow |
-| Missing card, missing `llms.txt`, or HTTP 404 or 5xx | One line for your customers' AI | 249 USD | https://samedaydesk.com/care/buy?offer=agent_front_door |
+| Missing card, missing or oversized `llms.txt`, or HTTP 404 or 5xx | One line for your customers' AI | 249 USD | https://samedaydesk.com/care/buy?offer=agent_front_door |
 | HTTP 401 or a sign-in wall | Put your app inside ChatGPT and Claude | 349 USD | https://samedaydesk.com/checkout?offer=agent_mcp_server |
 | `PAYMENT-REQUIRED` over 6500 bytes, a header block over 8192 bytes, or that header missing from `Access-Control-Expose-Headers` | Get paid by AI agents | 499 USD | https://samedaydesk.com/care/buy?offer=machine_payment_route |
 
