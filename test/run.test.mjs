@@ -8,7 +8,18 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { assessAddress, gradeFor, run } from "../run.mjs";
+import {
+  assessAddress,
+  budgetGrade,
+  gradeFor,
+  isWriteToolName,
+  mcpBadgeUrl,
+  parseMcpMessages,
+  parseMcpUrlArg,
+  rpcResult,
+  run,
+  summarizeTools,
+} from "../run.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const runPath = fileURLToPath(new URL("../run.mjs", import.meta.url));
@@ -43,6 +54,9 @@ function listen(handler) {
       resolve({
         seen,
         url: `http://127.0.0.1:${port}/`,
+        drop: () => {
+          if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+        },
         close: () => new Promise((done) => server.close(done)),
       });
     });
@@ -126,9 +140,9 @@ function parseOutput(text) {
   return { score, grade, failing, report: JSON.parse(json) };
 }
 
-function spawnRun(env) {
+function spawnRun(env, args = []) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [runPath], { env });
+    const child = spawn(process.execPath, [runPath, ...args], { env });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => { stdout += chunk; });
@@ -1031,6 +1045,593 @@ test("HTTP 402 with a payment challenge is not bare_402", async () => {
   }
 });
 
+function readReqBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+function toolsAtTokens(tokens) {
+  const shell = [{ name: "read", description: "" }];
+  const overhead = Buffer.byteLength(JSON.stringify(shell));
+  const targetBytes = tokens * 4;
+  const pad = targetBytes - overhead;
+  assert.equal(pad >= 0, true, String(tokens));
+  const tools = [{ name: "read", description: "a".repeat(pad) }];
+  const summary = summarizeTools(tools);
+  assert.equal(summary.payload_bytes, targetBytes);
+  assert.equal(summary.estimated_tokens, tokens);
+  assert.equal(summary.estimated_tokens, Math.ceil(summary.payload_bytes / 4));
+  return summary;
+}
+
+const JSON_TOOLS = [
+  { name: "read" },
+  { name: "create_issue" },
+  { name: "list_posts" },
+  { name: "send-mail" },
+  { name: "update" },
+  { name: "search" },
+  { name: "delete_row" },
+  { name: "POST" },
+  { name: "patch_doc" },
+  { name: "remove" },
+  { name: "charge" },
+  { name: "pay" },
+  { name: "put" },
+  { name: "posts" },
+  { name: "payment" },
+  { name: "createIssue" },
+];
+
+function parseMcpOutput(text) {
+  const pick = (name) => {
+    const match = text.match(new RegExp(`^${name}=(.*)$`, "m"));
+    return match ? match[1] : "";
+  };
+  const marker = text.match(/^pr_comment_markdown<<(\S+)$/m);
+  let comment = "";
+  if (marker) {
+    const token = marker[1];
+    comment = text.split(`pr_comment_markdown<<${token}\n`)[1].split(`\n${token}`)[0];
+  }
+  return {
+    toolCount: pick("mcp_tool_count"),
+    writeCount: pick("mcp_write_tool_count"),
+    tokens: pick("mcp_estimated_tokens"),
+    grade: pick("mcp_grade"),
+    badge: pick("mcp_badge_url"),
+    comment,
+  };
+}
+
+function mcpCalls(seen) {
+  return seen.filter((hit) => hit.method === "POST");
+}
+
+async function serveMcp(mode, tools) {
+  const calls = [];
+  const site = await listen(async (req, res, url) => {
+    try {
+      if (req.method === "POST" && url.pathname === "/mcp") {
+        const raw = await readReqBody(req);
+        let message = null;
+        try {
+          message = JSON.parse(raw);
+        } catch {
+          message = null;
+        }
+        calls.push({
+          session: req.headers["mcp-session-id"] || "",
+          accept: req.headers.accept || "",
+          contentType: req.headers["content-type"] || "",
+          authorization: req.headers.authorization || "",
+          cookie: req.headers.cookie || "",
+          protocol: req.headers["mcp-protocol-version"] || "",
+          rpcMethod: message && message.method ? message.method : "",
+          rpcId: message ? message.id : undefined,
+        });
+        const session = "sess-budget-1";
+        if (message && message.method === "initialize") {
+          const payload = {
+            jsonrpc: "2.0",
+            id: message.id,
+            result: {
+              protocolVersion: "2025-06-18",
+              capabilities: { tools: {} },
+              serverInfo: { name: "fixture", version: "1" },
+            },
+          };
+          const headers = { "mcp-session-id": session };
+          if (mode === "sse") {
+            res.writeHead(200, { ...headers, "content-type": "text/event-stream" });
+            res.end(`: ready\nevent: message\ndata: ${JSON.stringify(payload)}\n\n`);
+          } else {
+            res.writeHead(200, { ...headers, "content-type": "application/json" });
+            res.end(JSON.stringify(payload));
+          }
+          return;
+        }
+        if (message && message.method === "notifications/initialized") {
+          res.writeHead(mode === "sse" ? 500 : 202, { "content-type": "application/json" });
+          res.end(mode === "sse" ? "nope" : "");
+          return;
+        }
+        if (message && message.method === "tools/list") {
+          const payload = { jsonrpc: "2.0", id: message.id, result: { tools } };
+          if (mode === "sse") {
+            res.writeHead(200, { "content-type": "text/event-stream", "mcp-session-id": session });
+            res.end(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
+          } else {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify(payload));
+          }
+          return;
+        }
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32601, message: "nope" } }));
+        return;
+      }
+      aGrade(req, res, url);
+    } catch {
+      if (!res.headersSent) res.writeHead(500, { "content-type": "text/plain" });
+      res.end("error");
+    }
+  });
+  return { site, calls, mcpUrl: new URL("/mcp", site.url).href };
+}
+
+test("MCP budget grades, write names, and the badge query", () => {
+  for (const name of ["create", "update_user", "delete-row", "send", "POST", "put_file", "patch", "remove_item", "charge_card", "pay", "my_create_tool", "Create"]) {
+    assert.equal(isWriteToolName(name), true, name);
+  }
+  for (const name of ["list", "read_file", "posts", "payment", "createIssue", "recreate", "search", "list_posts", ""]) {
+    assert.equal(isWriteToolName(name), false, name);
+  }
+  assert.equal(budgetGrade(0), "compact");
+  assert.equal(budgetGrade(1500), "compact");
+  assert.equal(budgetGrade(1501), "lean");
+  assert.equal(budgetGrade(4000), "lean");
+  assert.equal(budgetGrade(4001), "heavy");
+  assert.equal(budgetGrade(10000), "heavy");
+  assert.equal(budgetGrade(10001), "bloated");
+  assert.equal(toolsAtTokens(1500).grade, "compact");
+  assert.equal(toolsAtTokens(1501).grade, "lean");
+  assert.equal(toolsAtTokens(4000).grade, "lean");
+  assert.equal(toolsAtTokens(4001).grade, "heavy");
+  assert.equal(toolsAtTokens(10000).grade, "heavy");
+  assert.equal(toolsAtTokens(10001).grade, "bloated");
+  const summary = summarizeTools(JSON_TOOLS);
+  assert.equal(summary.tool_count, 16);
+  assert.equal(summary.write_tool_count, 10);
+  assert.equal(summary.grade, budgetGrade(summary.estimated_tokens));
+  assert.equal(
+    mcpBadgeUrl({ tool_count: 3, write_tool_count: 0, estimated_tokens: 850 }),
+    "https://api.neomorphic.io/api/lab/v1/mcp-budget-badge.svg?tools=3&write=0&tokens=850",
+  );
+  assert.equal(mcpBadgeUrl(summary), `https://api.neomorphic.io/api/lab/v1/mcp-budget-badge.svg?tools=16&write=10&tokens=${summary.estimated_tokens}`);
+  const sse = [
+    ": ping",
+    "event: message",
+    "data: {\"jsonrpc\":\"2.0\",\"id\":2,",
+    "data: \"result\":{\"tools\":[{\"name\":\"send\"}]}}",
+    "",
+  ].join("\n");
+  const parsed = rpcResult(parseMcpMessages("text/event-stream", sse), 2);
+  assert.equal(parsed.result.tools[0].name, "send");
+  assert.equal(parseMcpUrlArg(["--mcp-url", "https://example.com/mcp"]), "https://example.com/mcp");
+  assert.equal(parseMcpUrlArg(["--mcp-url=https://example.com/mcp"]), "https://example.com/mcp");
+  assert.equal(parseMcpUrlArg(["--other"]), undefined);
+  assert.throws(() => parseMcpUrlArg(["--mcp-url"]), (error) => error.code === "invalid_input" && error.reason === "mcp-url");
+  assert.throws(() => parseMcpUrlArg(["--mcp-url="]), (error) => error.reason === "mcp-url");
+});
+
+test("an omitted mcp-url keeps the URL audit and writes no budget outputs", async () => {
+  const site = await listen(aGrade);
+  const dir = await mkdtemp(path.join(tmpdir(), "wire-check-mcp-skip-"));
+  const outputPath = path.join(dir, "output.txt");
+  const summaryPath = path.join(dir, "summary.md");
+  try {
+    const plain = await run({
+      url: site.url,
+      allowLoopback: true,
+      checkBots: false,
+      summaryPath,
+      outputPath,
+    });
+    const blank = await run({
+      url: site.url,
+      mcpUrl: "",
+      allowLoopback: true,
+      checkBots: false,
+      stepSummary: false,
+    });
+    assert.equal(plain.code, 0);
+    assert.equal(plain.report.score, 100);
+    assert.equal(plain.report.grade, "A");
+    assert.equal(plain.report.mcpBudget, undefined);
+    assert.equal(blank.report.mcpBudget, undefined);
+    assert.equal(blank.report.score, plain.report.score);
+    assert.deepEqual(blank.report.failingChecks, plain.report.failingChecks);
+    const bare = plain.report.checks.find((item) => item.id === "bare_402");
+    const llms = plain.report.checks.find((item) => item.id === "llms_txt");
+    assert.equal(bare.pass, true);
+    assert.equal(llms.pass, true);
+    const output = await readFile(outputPath, "utf8");
+    const summary = await readFile(summaryPath, "utf8");
+    assert.equal(output.includes("mcp_tool_count"), false);
+    assert.equal(output.includes("mcp_badge_url"), false);
+    assert.equal(output.includes("pr_comment_markdown"), false);
+    assert.equal(summary.includes("## MCP Budget"), false);
+    assert.match(summary, /## Wire Check/);
+    assert.equal(site.seen.some((hit) => hit.method === "POST"), false);
+    assert.equal(site.seen.every((hit) => hit.method === "GET"), true);
+  } finally {
+    await site.close();
+  }
+});
+
+test("JSON and SSE tools/list fill the badge outputs without changing the score", async () => {
+  const json = await serveMcp("json", JSON_TOOLS);
+  const sseTools = [{ name: "read" }, { name: "delete" }];
+  const sse = await serveMcp("sse", sseTools);
+  const dir = await mkdtemp(path.join(tmpdir(), "wire-check-mcp-"));
+  const outputPath = path.join(dir, "output.txt");
+  const summaryPath = path.join(dir, "summary.md");
+  try {
+    const before = await run({
+      url: json.site.url,
+      allowLoopback: true,
+      checkBots: false,
+      stepSummary: false,
+    });
+    const result = await run({
+      url: json.site.url,
+      mcpUrl: json.mcpUrl,
+      allowLoopback: true,
+      checkBots: false,
+      summaryPath,
+      outputPath,
+    });
+    const expected = summarizeTools(JSON_TOOLS);
+    assert.equal(result.code, 0);
+    assert.equal(result.report.score, 100);
+    assert.equal(result.report.score, before.report.score);
+    assert.deepEqual(result.report.failingChecks, before.report.failingChecks);
+    assert.equal(result.report.checks.find((item) => item.id === "bare_402").pass, true);
+    assert.equal(result.report.checks.find((item) => item.id === "llms_txt").pass, true);
+    const budget = result.report.mcpBudget;
+    assert.equal(budget.ok, true);
+    assert.equal(budget.tool_count, 16);
+    assert.equal(budget.write_tool_count, 10);
+    assert.equal(budget.payload_bytes, expected.payload_bytes);
+    assert.equal(budget.estimated_tokens, expected.estimated_tokens);
+    assert.equal(budget.estimated_tokens, Math.ceil(budget.payload_bytes / 4));
+    assert.equal(budget.grade, expected.grade);
+    assert.equal(budget.badge_url, mcpBadgeUrl(expected));
+    const encoded = encodeURIComponent(json.mcpUrl);
+    const badgeLink = `[![MCP Tool Budget](${budget.badge_url})](https://api.neomorphic.io/api/lab/v1/mcp-budget?url=${encoded})`;
+    assert.equal(budget.pr_comment_markdown.includes(badgeLink), true);
+    assert.match(budget.pr_comment_markdown, /https:\/\/apify\.com\/epistemedeus\/mcp-tool-budget/);
+    assert.match(budget.pr_comment_markdown, /hint, not proof of a write/);
+    assert.equal(budget.pr_comment_markdown.includes("\u2014"), false);
+    const output = parseMcpOutput(await readFile(outputPath, "utf8"));
+    assert.equal(output.toolCount, "16");
+    assert.equal(output.writeCount, "10");
+    assert.equal(output.tokens, String(expected.estimated_tokens));
+    assert.equal(output.grade, expected.grade);
+    assert.equal(output.badge, budget.badge_url);
+    assert.equal(output.comment, budget.pr_comment_markdown.replace(/\n$/, ""));
+    const summary = await readFile(summaryPath, "utf8");
+    assert.match(summary, /## Wire Check/);
+    assert.match(summary, /## MCP Budget/);
+    assert.match(summary, /https:\/\/apify\.com\/epistemedeus\/mcp-tool-budget/);
+    assert.equal(json.calls.map((call) => call.rpcMethod).join(","), "initialize,notifications/initialized,tools/list");
+    assert.equal(json.calls.every((call) => call.accept === "application/json, text/event-stream"), true);
+    assert.equal(json.calls.every((call) => call.contentType === "application/json"), true);
+    assert.equal(json.calls.every((call) => !call.cookie && !call.authorization), true);
+    assert.equal(json.calls[0].protocol, "2025-03-26");
+    assert.equal(json.calls[0].session, "");
+    assert.equal(json.calls[1].protocol, "2025-06-18");
+    assert.equal(json.calls[1].session, "sess-budget-1");
+    assert.equal(json.calls[2].protocol, "2025-06-18");
+    assert.equal(json.calls[2].session, "sess-budget-1");
+    assert.equal(json.calls[2].rpcId, 2);
+    assert.equal(json.site.seen.some((hit) => hit.method === "POST" && hit.path !== "/mcp"), false);
+    assert.equal(json.site.seen.some((hit) => /tools\/call/.test(hit.path)), false);
+
+    const streamed = await run({
+      url: sse.site.url,
+      mcpUrl: sse.mcpUrl,
+      allowLoopback: true,
+      checkBots: false,
+      stepSummary: false,
+    });
+    const sseExpected = summarizeTools(sseTools);
+    assert.equal(streamed.code, 0);
+    assert.equal(streamed.report.score, 100);
+    assert.equal(streamed.report.mcpBudget.tool_count, 2);
+    assert.equal(streamed.report.mcpBudget.write_tool_count, 1);
+    assert.equal(streamed.report.mcpBudget.estimated_tokens, sseExpected.estimated_tokens);
+    assert.equal(streamed.report.mcpBudget.grade, sseExpected.grade);
+    assert.equal(streamed.report.mcpBudget.badge_url, mcpBadgeUrl(sseExpected));
+    assert.equal(sse.calls.map((call) => call.rpcMethod).join(","), "initialize,notifications/initialized,tools/list");
+    assert.equal(sse.calls[1].rpcMethod, "notifications/initialized");
+    assert.equal(sse.calls[2].session, "sess-budget-1");
+    assert.match(streamed.report.mcpBudget.pr_comment_markdown, /https:\/\/api\.neomorphic\.io\/api\/lab\/v1\/mcp-budget\?url=/);
+    assert.match(streamed.report.mcpBudget.pr_comment_markdown, /https:\/\/apify\.com\/epistemedeus\/mcp-tool-budget/);
+  } finally {
+    await json.site.close();
+    await sse.site.close();
+  }
+});
+
+test("the CLI flag and INPUT_MCP_URL both emit the badge", async () => {
+  const flagged = await serveMcp("json", [{ name: "read" }, { name: "create" }]);
+  const fromEnv = await serveMcp("json", [{ name: "read" }, { name: "create" }]);
+  const flagDir = await mkdtemp(path.join(tmpdir(), "wire-check-mcp-flag-"));
+  const envDir = await mkdtemp(path.join(tmpdir(), "wire-check-mcp-env-"));
+  try {
+    const flagRun = await spawnRun({
+      PATH: process.env.PATH || "",
+      NODE_TEST_CONTEXT: "child",
+      WIRE_CHECK_ALLOW_LOOPBACK: "1",
+      INPUT_URL: flagged.site.url,
+      INPUT_FAIL_BELOW: "0",
+      INPUT_CHECK_BOTS: "false",
+      INPUT_GITHUB_STEP_SUMMARY: "true",
+      GITHUB_OUTPUT: path.join(flagDir, "output.txt"),
+      GITHUB_STEP_SUMMARY: path.join(flagDir, "summary.md"),
+    }, ["--mcp-url", flagged.mcpUrl]);
+    assert.equal(flagRun.code, 0);
+    const flagOutput = parseMcpOutput(await readFile(path.join(flagDir, "output.txt"), "utf8"));
+    const expected = summarizeTools([{ name: "read" }, { name: "create" }]);
+    assert.equal(flagOutput.toolCount, "2");
+    assert.equal(flagOutput.writeCount, "1");
+    assert.equal(flagOutput.tokens, String(expected.estimated_tokens));
+    assert.equal(flagOutput.grade, expected.grade);
+    assert.equal(flagOutput.badge, mcpBadgeUrl(expected));
+    assert.match(flagOutput.comment, /\[\!\[MCP Tool Budget\]/);
+    const flagSummary = await readFile(path.join(flagDir, "summary.md"), "utf8");
+    assert.match(flagSummary, /## MCP Budget/);
+    assert.match(flagRun.stdout, /MCP Budget 2 tools, 1 write/);
+
+    const envRun = await spawnRun({
+      PATH: process.env.PATH || "",
+      NODE_TEST_CONTEXT: "child",
+      WIRE_CHECK_ALLOW_LOOPBACK: "1",
+      INPUT_URL: fromEnv.site.url,
+      INPUT_MCP_URL: fromEnv.mcpUrl,
+      INPUT_FAIL_BELOW: "0",
+      INPUT_CHECK_BOTS: "false",
+      INPUT_GITHUB_STEP_SUMMARY: "false",
+      GITHUB_OUTPUT: path.join(envDir, "output.txt"),
+    });
+    assert.equal(envRun.code, 0);
+    const envOutput = parseMcpOutput(await readFile(path.join(envDir, "output.txt"), "utf8"));
+    assert.equal(envOutput.badge, flagOutput.badge);
+    assert.equal(envOutput.writeCount, "1");
+    assert.equal(fromEnv.calls.filter((call) => call.rpcMethod === "tools/list").length, 1);
+
+    const missing = await spawnRun({
+      PATH: process.env.PATH || "",
+      INPUT_URL: "https://example.com/",
+    }, ["--mcp-url"]);
+    assert.equal(missing.code, 2);
+    assert.match(missing.stderr, /invalid_input: mcp-url/);
+  } finally {
+    await flagged.site.close();
+    await fromEnv.site.close();
+  }
+});
+
+test("a refused mcp-url exits 2 before any request, and a bad probe keeps the score", async () => {
+  let hits = 0;
+  const errors = [];
+  const logs = [];
+  const originalError = console.error;
+  const originalLog = console.log;
+  console.error = (line) => errors.push(String(line));
+  console.log = (line) => logs.push(String(line));
+  const sink = await listen((_req, res) => {
+    hits += 1;
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end("sink");
+  });
+  try {
+    const blocked = await run({
+      url: "https://example.com/",
+      mcpUrl: "https://169.254.169.254/latest/meta-data",
+      allowLoopback: true,
+      stepSummary: false,
+      requestImpl: async () => {
+        hits += 1;
+        return { status: 200, headers: { "content-type": "text/plain" }, body: "x" };
+      },
+    });
+    assert.equal(blocked.code, 2);
+    assert.equal(blocked.error.reason, "link_local");
+    const creds = await run({
+      url: "https://example.com/",
+      mcpUrl: "https://user:s3cret-token@example.com/mcp",
+      stepSummary: false,
+      requestImpl: async () => {
+        hits += 1;
+        return { status: 200, headers: { "content-type": "text/plain" }, body: "x" };
+      },
+    });
+    assert.equal(creds.code, 2);
+    assert.equal(creds.error.reason, "credentials");
+    const querySecret = await run({
+      url: "https://example.com/",
+      mcpUrl: "https://example.com/mcp?api_key=s3cret-token",
+      stepSummary: false,
+      requestImpl: async () => {
+        hits += 1;
+        return { status: 200, headers: { "content-type": "text/plain" }, body: "x" };
+      },
+    });
+    assert.equal(querySecret.code, 2);
+    assert.equal(querySecret.error.reason, "credentials");
+    const fileUrl = await run({
+      url: "https://example.com/",
+      mcpUrl: "file:///etc/passwd",
+      stepSummary: false,
+      requestImpl: async () => {
+        hits += 1;
+        return { status: 200, headers: {}, body: "" };
+      },
+    });
+    assert.equal(fileUrl.code, 2);
+    assert.equal(fileUrl.error.reason, "scheme");
+    const loopback = await run({
+      url: "https://example.com/",
+      mcpUrl: sink.url,
+      allowLoopback: false,
+      stepSummary: false,
+      requestImpl: async () => {
+        hits += 1;
+        return { status: 200, headers: {}, body: "" };
+      },
+    });
+    assert.equal(loopback.code, 2);
+    assert.equal(loopback.error.reason, "scheme");
+    assert.equal(sink.seen.length, 0);
+    const httpsLoopback = await run({
+      url: "https://example.com/",
+      mcpUrl: "https://127.0.0.1/mcp",
+      allowLoopback: true,
+      stepSummary: false,
+      requestImpl: async () => {
+        hits += 1;
+        return { status: 200, headers: {}, body: "" };
+      },
+    });
+    assert.equal(httpsLoopback.code, 2);
+    assert.equal(httpsLoopback.error.reason, "loopback");
+    const dns = await run({
+      url: "https://example.com/",
+      mcpUrl: "https://mcp.example/mcp",
+      stepSummary: false,
+      resolve: async () => [{ address: "10.9.9.9", family: 4 }],
+      requestImpl: async () => {
+        hits += 1;
+        return { status: 200, headers: {}, body: "" };
+      },
+    });
+    assert.equal(dns.code, 2);
+    assert.equal(dns.error.reason, "rfc1918");
+    assert.equal(hits, 0);
+    const text = `${errors.join("\n")}\n${logs.join("\n")}`;
+    assert.equal(text.includes("s3cret-token"), false);
+    assert.equal(text.includes("169.254.169.254"), false);
+  } finally {
+    console.error = originalError;
+    console.log = originalLog;
+    await sink.close();
+  }
+
+  let redirected = 0;
+  const redirectSink = await listen((_req, res) => {
+    redirected += 1;
+    res.writeHead(200);
+    res.end("no");
+  });
+  const redirectSite = await listen(async (req, res, url) => {
+    if (req.method === "POST") {
+      await readReqBody(req);
+      res.writeHead(302, { location: `${redirectSink.url}latest` });
+      res.end();
+      return;
+    }
+    aGrade(req, res, url);
+  });
+  const slow = await listen(async (req, res, url) => {
+    if (req.method === "POST") {
+      await readReqBody(req);
+      return;
+    }
+    aGrade(req, res, url);
+  });
+  const capped = await listen(async (req, res, url) => {
+    if (req.method === "POST" && url.pathname === "/mcp") {
+      const raw = await readReqBody(req);
+      const message = JSON.parse(raw);
+      if (message.method === "initialize") {
+        res.writeHead(200, { "content-type": "application/json", "mcp-session-id": "sess-budget-1" });
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: { protocolVersion: "2025-03-26", capabilities: {}, serverInfo: { name: "fixture", version: "1" } },
+        }));
+        return;
+      }
+      if (message.method === "notifications/initialized") {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json", "content-length": "5000" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: 2, result: { tools: [] } }));
+      return;
+    }
+    aGrade(req, res, url);
+  });
+  try {
+    const moved = await run({
+      url: redirectSite.url,
+      mcpUrl: new URL("/mcp", redirectSite.url).href,
+      allowLoopback: true,
+      checkBots: false,
+      stepSummary: false,
+    });
+    assert.equal(moved.code, 0);
+    assert.equal(moved.report.score, 100);
+    assert.equal(moved.report.mcpBudget.ok, false);
+    assert.equal(moved.report.mcpBudget.badge_url, undefined);
+    assert.equal(mcpCalls(redirectSite.seen).length, 1);
+    assert.equal(redirected, 0);
+    assert.equal(moved.report.mcpBudget.pr_comment_markdown.includes("mcp-budget-badge.svg"), false);
+    assert.match(moved.report.mcpBudget.pr_comment_markdown, /https:\/\/apify\.com\/epistemedeus\/mcp-tool-budget/);
+
+    const started = Date.now();
+    const timed = await run({
+      url: slow.url,
+      mcpUrl: new URL("/mcp", slow.url).href,
+      allowLoopback: true,
+      checkBots: false,
+      timeoutMs: 200,
+      stepSummary: false,
+    });
+    assert.equal(timed.code, 0);
+    assert.equal(timed.report.score, 100);
+    assert.equal(timed.report.mcpBudget.ok, false);
+    assert.equal(Date.now() - started < 2000, true);
+
+    const oversized = await run({
+      url: capped.url,
+      mcpUrl: new URL("/mcp", capped.url).href,
+      allowLoopback: true,
+      checkBots: false,
+      maxBodyBytes: 1000,
+      stepSummary: false,
+    });
+    assert.equal(oversized.code, 0);
+    assert.equal(oversized.report.score, 100);
+    assert.equal(oversized.report.mcpBudget.ok, false);
+    assert.equal(oversized.report.mcpBudget.tool_count, undefined);
+  } finally {
+    slow.drop();
+    await slow.close();
+    await redirectSite.close();
+    await redirectSink.close();
+    await capped.close();
+  }
+});
+
 test("mapped and documentation addresses stay blocked", () => {
   assert.equal(assessAddress("::ffff:10.0.0.1").reason, "rfc1918");
   assert.equal(assessAddress("::ffff:169.254.169.254").reason, "link_local");
@@ -1062,11 +1663,24 @@ test("the root action stays dependency free and names the published repairs", ()
     "https://samedaydesk.com/api/wire-repair/badge.svg?url=https%3A%2F%2Fagents.samedaydesk.com",
     "https://neomorphic.io/lab/wire-check",
     "https://samedaydesk.com",
+    "https://api.neomorphic.io/api/lab/v1/mcp-budget-badge.svg?tools=",
+    "https://api.neomorphic.io/api/lab/v1/mcp-budget?url=",
+    "https://apify.com/epistemedeus/mcp-tool-budget",
+    "mcp-url: https://example.com/mcp",
+    "pr_comment_markdown",
   ]) {
     assert.equal(readme.includes(href), true, href);
   }
   const action = readFileSync(path.join(root, "action.yml"), "utf8");
   assert.match(action, /^name: MCP wire check$/m);
+  assert.match(action, /mcp-url:/);
+  assert.match(action, /mcp_tool_count:/);
+  assert.match(action, /mcp_write_tool_count:/);
+  assert.match(action, /mcp_estimated_tokens:/);
+  assert.match(action, /mcp_grade:/);
+  assert.match(action, /mcp_badge_url:/);
+  assert.match(action, /pr_comment_markdown:/);
+  assert.match(action, /INPUT_MCP_URL:/);
   const source = readFileSync(runPath, "utf8");
   const imports = [...source.matchAll(/from\s+["']([^"']+)["']/g)].map((match) => match[1]);
   assert.equal(imports.length > 0, true);
