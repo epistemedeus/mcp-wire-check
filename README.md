@@ -1,66 +1,81 @@
 # MCP wire check
 
-Zero-dependency MIT GitHub Action and Python 3 CLI. It performs an unpaid, read-only check of one MCP Streamable HTTP endpoint.
+[![SameDayDesk Wire score for agents.samedaydesk.com](https://samedaydesk.com/api/wire-repair/badge.svg?url=https%3A%2F%2Fagents.samedaydesk.com)](https://samedaydesk.com)
 
-The checker sends only these JSON-RPC methods:
+Zero-dependency Node 22 GitHub Action. It scores one public HTTPS URL from 0 to 100 and writes a grade from A to F. It sends GET only. It does not send cookies, authorization headers, or a request body.
 
-1. `initialize`
-2. `notifications/initialized` after a legacy initialize result
-3. `tools/list`, following `nextCursor` until it is absent
+The Marketplace listing stays under the name `MCP wire check`, which is the name already published at [github.com/marketplace/actions/mcp-wire-check](https://github.com/marketplace/actions/mcp-wire-check). [Wire Check lab](https://neomorphic.io/lab/wire-check). [SameDayDesk](https://samedaydesk.com).
 
-It never sends `tools/call`, a wallet, a payment header, or usage telemetry.
+Release `v0.1.0` is still the published action. It runs the Python `initialize` and `tools/list` checker. Those files are in [protocol/](protocol/) on this branch, and they remain at the repository root on tag `v0.1.0`. This root action does not replace that tag.
 
-## What it checks
+## Checks
 
-1. Initialize handshake. The request offers a protocol version. The result must be a JSON-RPC 2.0 object with `protocolVersion`, `capabilities`, and `serverInfo.name`. Spec: https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle
-2. Content type and envelope. A request response must be `application/json` or `text/event-stream`, and the body must be one JSON-RPC 2.0 object. Spec: https://modelcontextprotocol.io/specification/2025-06-18/basic/transports
-3. Session header. When the negotiated revision is not `2026-07-28`, `Mcp-Session-Id` must be visible ASCII (`0x21` to `0x7E`) if the server sends it, and it is echoed on later requests. A missing session that later requests demand is a failure. HTTP 404 on a session-bearing call retries initialize once.
-4. Cursor loop. `tools/list` stops on a repeated `nextCursor` and on the page cap. A partial list is a failure, and the tools already read are kept. Spec: https://modelcontextprotocol.io/specification/2025-06-18/server/utilities/pagination
-5. Schema hygiene. Each tool needs an object `inputSchema`. Boolean schemas are reported. A JSON-RPC `error.code` must be an integer in the defined set, the server range `-32099` to `-32000`, or an application code outside the reserved range `-32768` to `-32000`. Spec: https://www.jsonrpc.org/specification and https://modelcontextprotocol.io/specification/2025-06-18/server/tools
+| Check | Points | Pass |
+| --- | --- | --- |
+| Origin | 15 | Browser GET returns HTTP 2xx, or HTTP 402 |
+| AI bots | 25 | GPTBot, ClaudeBot, and PerplexityBot are allowed. A Cloudflare or WAF HTTP 403 fails this check. |
+| llms.txt | 15 | `/llms.txt` returns non-empty text |
+| MCP server card | 15 | `/.well-known/mcp/server-card.json` returns a JSON object |
+| AI catalog | 10 | `/.well-known/ai-catalog.json` returns a JSON object |
+| A2A agent card | 10 | `/.well-known/agent-card.json` returns a JSON object |
+| x402 or MPP | 10 | HTTP 402, a payment header, or `/.well-known/x402` JSON |
 
-`2026-07-28` is stateless: the checker sends `tools/list` with `MCP-Protocol-Version`, `Mcp-Method`, and `_meta`, and it does not require `Mcp-Session-Id`. Spec: https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http
+Grades: A at 90, B at 80, C at 70, D at 60, F below 60. `fail-below: 0` records the score and does not fail the step. A refused URL exits 2 and does not send the request.
 
-If initialize is rejected with a supported modern version, the checker sends that stateless `tools/list` once. If a modern request is not a recognized modern result, it falls back to `initialize` with `2025-06-18`.
+The runner does not measure payment-header byte length. Use the diagnosis URL for the 499 USD header and CORS case.
 
-## Commons catalog
+## Repairs
 
-Every failure includes fix guidance and these URLs:
+The step summary links to `https://samedaydesk.com/api/wire-repair/diagnose?url=` plus the URL under test. These are the published repairs that diagnosis can recommend:
 
-- https://neomorphic.io/commons/units.json
-- https://neomorphic.io/lab/doctor/
-- https://samedaydesk.com/start.md
+| Signal | Repair | Price | Checkout |
+| --- | --- | --- | --- |
+| GPTBot, ClaudeBot, or PerplexityBot HTTP 403 | Hand one job to AI | 149 USD | https://samedaydesk.com/checkout?offer=agent_workflow |
+| Missing card, missing `llms.txt`, or HTTP 404 or 5xx | One line for your customers' AI | 249 USD | https://samedaydesk.com/care/buy?offer=agent_front_door |
+| HTTP 401 or a sign-in wall | Put your app inside ChatGPT and Claude | 349 USD | https://samedaydesk.com/checkout?offer=agent_mcp_server |
+| `PAYMENT-REQUIRED` over 6500 bytes, a header block over 8192 bytes, or that header missing from `Access-Control-Expose-Headers` | Get paid by AI agents | 499 USD | https://samedaydesk.com/care/buy?offer=machine_payment_route |
 
-When the loaded catalog contains the unit id for that finding, the report quotes that record's summary and action. If the id is absent, the report says so and does not invent an id. These ids are the ones this checker knows:
+## Use
 
-| Finding | Unit |
-| --- | --- |
-| Repeated tools/list cursor | `ku_9761069253ac84e80730082f848c2f71` |
-| Page cap reached with `nextCursor` still set | `ku_879ba58f1398192f30b4c7e7d2946bc9` |
-| Session id required but not returned | `ku_ace5a38661ce7026b33c4665577390f4` |
-| HTTP 404 for a session-bearing call | `ku_876f08e4d7da2e881577fb00be994241` |
-| HTTP 415 | `ku_2dac8448eaf492042bd171514af2c75a` |
-| HTTP 406 | `ku_7fa1b7087eb311694969f9b3092574c9` |
-| Protocol version header rejected | `ku_cb768857c9c21381520e866b80f1aa60` |
-| Boolean JSON Schema | `ku_66fef3232ff2023bba503699407767c4` |
-
-## Run
-
-```bash
-python3 actions/mcp-wire-check/mcp_wire_check.py --url https://example.com/mcp --json
-```
-
-`https://example.com/mcp` is a placeholder, not a claim that this host speaks MCP.
-
-`--json` prints the report. `--annotations` prints GitHub `::error::` and `::warning::` lines. `--strict` makes warnings fail. `--no-units` skips the catalog fetch. `--units-file` reads a local catalog. Exit 0 means no errors, exit 1 means a failed check, and exit 2 means the arguments were not usable.
-
-Public HTTP is refused. Loopback HTTP is allowed so a local fixture can run. Private, link-local, and reserved addresses are refused.
+After a `v1.0.0` Marketplace release, pin that tag:
 
 ```yaml
-- uses: epistemedeus/x402-data-gateway-skills/actions/mcp-wire-check@MAIN_OR_TAG
+- uses: epistemedeus/mcp-wire-check@v1.0.0
   with:
-    url: https://example.com/mcp
+    url: https://example.com
+    fail-below: "0"
 ```
 
-Replace `MAIN_OR_TAG` with the ref that contains this action. This file does not publish a Marketplace listing.
+`https://example.com` is a placeholder. The runner needs Node 22 on `PATH`. `ubuntu-24.04` with `actions/setup-node` at Node 22 provides it.
+
+Until that tag exists, `epistemedeus/mcp-wire-check@v0.1.0` is the Python checker from the published release. Do not point a workflow at `@main` for the old inputs (`protocol_version`, `timeout_seconds`, `max_pages`, `strict`, `units_url`, `report_to_commons`). This root action does not accept them.
+
+Badge for any public host, with the host URL encoded in `url`:
+
+```markdown
+[![SameDayDesk Wire](https://samedaydesk.com/api/wire-repair/badge.svg?url=https%3A%2F%2Fexample.com)](https://samedaydesk.com)
+```
+
+## Publish the next Marketplace release
+
+Merging this branch does not change the live listing. GitHub reads the published release, and the publish checkbox is only on the release form. The Releases API cannot set it. Publishing asks for two-factor authentication.
+
+1. Merge this pull request into `main`.
+2. Open the draft release from the `action.yml` banner, or open https://github.com/epistemedeus/mcp-wire-check/releases/new.
+3. Create tag `v1.0.0` on `main`. Leave tag `v0.1.0` on `b1bd52d7d8a2f41f021d7a789ea0168e3035f364`.
+4. Check **Publish this Action to the GitHub Marketplace**. If the checkbox is disabled, accept the Marketplace Developer Agreement from the link on that form.
+5. Primary category: Code quality. Optional second category: Continuous integration. Use the labels the form actually shows.
+6. Publish the release.
+7. Confirm https://github.com/marketplace/actions/mcp-wire-check still returns HTTP 200 and the description matches this `action.yml`.
+
+Do not rename the action. The listing is bound to `name: MCP wire check`. A different name is a different Marketplace page, and https://github.com/marketplace/actions/wire-check is a separate slug.
+
+Local check:
+
+```bash
+node --test test/run.test.mjs
+```
+
+Upstream runner: `epistemedeus/x402-data-gateway-skills` `actions/wire-check` at `45a86be921d16f2a4a33beaccbbe7c6ce8601ce8`.
 
 Contact: contact@neomorphic.io
