@@ -475,6 +475,182 @@ test("a body larger than the read cap keeps the HTTP status already received", a
   }
 });
 
+function llmsSized(bytes, headers = {}) {
+  const payload = Buffer.alloc(bytes, 0x61);
+  return (req, res, url) => {
+    if (url.pathname === "/llms.txt") {
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8", ...headers });
+      res.end(payload);
+      return;
+    }
+    aGrade(req, res, url);
+  };
+}
+
+function sizeCheck(report) {
+  return report.checks.find((item) => item.id === "llms_txt_oversized");
+}
+
+test("a compact llms.txt under 100 KB passes and keeps the badge", async () => {
+  const site = await listen(llmsSized(10585));
+  try {
+    const result = await run({ url: site.url, allowLoopback: true, checkBots: false, stepSummary: false });
+    const size = sizeCheck(result.report);
+    assert.equal(result.code, 0);
+    assert.equal(result.report.score, 100);
+    assert.equal(result.report.grade, "A");
+    assert.deepEqual(result.report.failingChecks, []);
+    assert.equal(size.pass, true);
+    assert.equal(size.earned, 0);
+    assert.equal(size.byteLength, 10585);
+    assert.match(size.detail, /10,585 bytes within the 100,000 byte budget/);
+    assert.equal(result.report.checks.find((item) => item.id === "llms_txt").pass, true);
+    assert.match(result.report.badge, /^\[!\[Agent Wire Score\]\(https:\/\/neomorphic\.io\/api\/lab\/v1\/badge\.svg\?url=/);
+    assert.match(result.report.links.diagnose, /https:\/\/samedaydesk\.com\/api\/wire-repair\/diagnose\?url=/);
+    assert.equal(JSON.stringify(result.report).includes("\u2014"), false);
+  } finally {
+    await site.close();
+  }
+});
+
+test("an llms.txt of exactly 100,000 bytes passes", async () => {
+  const site = await listen(llmsSized(100000, { "content-length": "100000" }));
+  try {
+    const result = await run({ url: site.url, allowLoopback: true, checkBots: false, stepSummary: false });
+    const size = sizeCheck(result.report);
+    assert.equal(result.report.score, 100);
+    assert.equal(result.report.grade, "A");
+    assert.equal(size.pass, true);
+    assert.equal(size.byteLength, 100000);
+    assert.equal(result.report.failingChecks.includes("llms_txt_oversized"), false);
+    assert.equal(result.report.checks.find((item) => item.id === "llms_txt").earned, 15);
+  } finally {
+    await site.close();
+  }
+});
+
+test("an llms.txt over 100,000 bytes is flagged and deducts 15 points", async () => {
+  const site = await listen(llmsSized(135734, { "content-length": "135734" }));
+  try {
+    const result = await run({ url: site.url, allowLoopback: true, checkBots: false, stepSummary: false });
+    const size = sizeCheck(result.report);
+    const presence = result.report.checks.find((item) => item.id === "llms_txt");
+    assert.equal(result.code, 0);
+    assert.equal(result.report.score, 85);
+    assert.equal(result.report.grade, "B");
+    assert.deepEqual(result.report.failingChecks, ["llms_txt_oversized"]);
+    assert.equal(presence.pass, true);
+    assert.equal(presence.earned, 15);
+    assert.equal(size.pass, false);
+    assert.equal(size.earned, -15);
+    assert.equal(size.byteLength, 135734);
+    assert.match(size.detail, /context-bloat: 135,734 bytes > 100,000 byte budget/);
+    assert.match(size.detail, /Keep \/llms\.txt as a compact index under 100 KB and put verbose docs at \/llms-full\.txt/);
+    assert.match(size.detail, /first 80,000 characters/);
+    assert.match(size.detail, /One line for your customers' AI/);
+    assert.match(size.detail, /https:\/\/samedaydesk\.com\/care\/buy\?offer=agent_front_door/);
+    assert.equal(size.detail.includes("249"), false);
+    assert.equal(size.detail.includes("USD"), false);
+    assert.equal(size.detail.includes("\u2014"), false);
+    assert.match(result.report.badge, /badge\.svg\?url=/);
+  } finally {
+    await site.close();
+  }
+});
+
+test("a chunked llms.txt of 135,734 bytes is counted without Content-Length", async () => {
+  const payload = Buffer.alloc(135734, 0x61);
+  const site = await listen((req, res, url) => {
+    if (url.pathname !== "/llms.txt") {
+      aGrade(req, res, url);
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+    res.write(payload.subarray(0, 60000));
+    res.write(payload.subarray(60000));
+    res.end();
+  });
+  try {
+    const result = await run({ url: site.url, allowLoopback: true, checkBots: false, stepSummary: false });
+    const size = sizeCheck(result.report);
+    assert.equal(size.byteLength, 135734);
+    assert.equal(size.pass, false);
+    assert.equal(result.report.score, 85);
+    assert.match(size.detail, /135,734 bytes > 100,000 byte budget/);
+  } finally {
+    await site.close();
+  }
+});
+
+test("Content-Length above the read cap still reports the declared llms.txt size", async () => {
+  const declared = 400000;
+  const site = await listen((req, res, url) => {
+    if (url.pathname !== "/llms.txt") {
+      aGrade(req, res, url);
+      return;
+    }
+    res.on("error", () => {});
+    req.on("aborted", () => {});
+    res.writeHead(200, {
+      "content-type": "text/plain; charset=utf-8",
+      "content-length": String(declared),
+    });
+    const chunk = Buffer.alloc(16384, 0x62);
+    let sent = 0;
+    const write = () => {
+      if (res.destroyed || res.writableEnded) return;
+      while (sent < declared) {
+        const size = Math.min(chunk.length, declared - sent);
+        const ok = res.write(size === chunk.length ? chunk : chunk.subarray(0, size));
+        sent += size;
+        if (!ok) {
+          res.once("drain", write);
+          return;
+        }
+      }
+      if (!res.destroyed) res.end();
+    };
+    write();
+  });
+  try {
+    const result = await run({ url: site.url, allowLoopback: true, checkBots: false, stepSummary: false });
+    const size = sizeCheck(result.report);
+    assert.equal(size.byteLength, declared);
+    assert.equal(size.pass, false);
+    assert.equal(result.report.score, 85);
+    assert.match(size.detail, /400,000 bytes > 100,000 byte budget/);
+  } finally {
+    await site.close();
+  }
+});
+
+test("a missing llms.txt stays on the existing check", async () => {
+  const site = await listen((req, res, url) => {
+    if (url.pathname === "/llms.txt") {
+      res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+      res.end("missing");
+      return;
+    }
+    aGrade(req, res, url);
+  });
+  try {
+    const result = await run({ url: site.url, allowLoopback: true, checkBots: false, stepSummary: false });
+    const size = sizeCheck(result.report);
+    const presence = result.report.checks.find((item) => item.id === "llms_txt");
+    assert.equal(result.report.score, 85);
+    assert.equal(result.report.grade, "B");
+    assert.equal(presence.pass, false);
+    assert.equal(presence.earned, 0);
+    assert.equal(size.pass, true);
+    assert.equal(size.earned, 0);
+    assert.equal(Object.hasOwn(size, "byteLength"), false);
+    assert.deepEqual(result.report.failingChecks, ["llms_txt"]);
+    assert.match(size.detail, /100,000 byte budget applies to HTTP 200/);
+  } finally {
+    await site.close();
+  }
+});
+
 test("mapped and documentation addresses stay blocked", () => {
   assert.equal(assessAddress("::ffff:10.0.0.1").reason, "rfc1918");
   assert.equal(assessAddress("::ffff:169.254.169.254").reason, "link_local");

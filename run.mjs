@@ -13,6 +13,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const MAX_REDIRECTS = 3;
 const MAX_BYTES = 131072;
+const COUNT_CAP = 262144;
+const LLMS_BYTE_BUDGET = 100000;
+const LLMS_OVERSIZE_PENALTY = 15;
+const DISCOVERY_REPAIR_URL = "https://samedaydesk.com/care/buy?offer=agent_front_door";
 const DEFAULT_TIMEOUT_MS = 8000;
 const POINTS = {
   origin: 15,
@@ -224,6 +228,20 @@ export async function pinTarget(urlString, options = {}) {
   };
 }
 
+function contentLengthHeader(headers) {
+  const raw = headers && headers["content-length"];
+  if (raw == null || raw === "") return null;
+  const text = String(raw).split(",")[0].trim();
+  if (!/^\d+$/.test(text)) return null;
+  const value = Number(text);
+  if (!Number.isSafeInteger(value)) return null;
+  return value;
+}
+
+function formatGrouped(value) {
+  return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
 function flattenHeaders(headers) {
   const out = {};
   for (const [key, value] of Object.entries(headers || {})) {
@@ -237,7 +255,11 @@ function flattenHeaders(headers) {
 
 function normalize(raw) {
   const headers = flattenHeaders(raw?.headers || {});
-  const body = typeof raw?.body === "string" ? raw.body.slice(0, MAX_BYTES) : "";
+  const original = typeof raw?.body === "string" ? raw.body : "";
+  const byteLength = Number.isSafeInteger(raw?.byteLength) && raw.byteLength >= 0
+    ? raw.byteLength
+    : Buffer.byteLength(original);
+  const body = original.length > MAX_BYTES ? original.slice(0, MAX_BYTES) : original;
   const contentType = headers["content-type"] || "";
   let json = null;
   const trimmed = body.trim();
@@ -261,11 +283,12 @@ function normalize(raw) {
     json,
     cloudflare,
     location: headers.location || "",
+    byteLength,
   };
 }
 
 function emptyResponse() {
-  return { status: 0, headers: {}, body: "", json: null, cloudflare: false, location: "" };
+  return { status: 0, headers: {}, body: "", json: null, cloudflare: false, location: "", byteLength: 0 };
 }
 
 function nodeRequest(target, ua, timeoutMs) {
@@ -295,26 +318,43 @@ function nodeRequest(target, ua, timeoutMs) {
       timeout,
     }, (res) => {
       const chunks = [];
-      let size = 0;
-      const done = () => finish(normalize({
-        status: res.statusCode || 0,
-        headers: res.headers,
-        body: Buffer.concat(chunks).toString("utf8"),
-      }));
+      let stored = 0;
+      let received = 0;
+      let closed = false;
+      const declared = contentLengthHeader(flattenHeaders(res.headers));
+      // Keep at most MAX_BYTES for content checks. Count past that, up to
+      // COUNT_CAP, so a large llms.txt still reports its real size. When the
+      // read stops at the cap, Content-Length is the size if it is at least
+      // the number of bytes already seen. IncomingMessage.destroy() on this
+      // TLS response exits the process, so stop with req.destroy() instead.
+      const finishBody = (reason) => {
+        if (closed) return;
+        closed = true;
+        const useDeclared = reason === "cap" && declared != null && declared >= received;
+        finish(normalize({
+          status: res.statusCode || 0,
+          headers: res.headers,
+          body: Buffer.concat(chunks).toString("utf8"),
+          byteLength: useDeclared ? declared : received,
+        }));
+      };
       res.on("data", (chunk) => {
-        if (size >= MAX_BYTES) return;
-        const room = MAX_BYTES - size;
-        chunks.push(chunk.length > room ? chunk.subarray(0, room) : chunk);
-        size += Math.min(chunk.length, room);
-        if (size >= MAX_BYTES) {
-          // IncomingMessage.destroy() on this TLS response exits the process. Keep the bytes already read.
-          done();
+        if (closed) return;
+        received += chunk.length;
+        if (stored < MAX_BYTES) {
+          const room = MAX_BYTES - stored;
+          const slice = chunk.subarray(0, Math.min(chunk.length, room));
+          chunks.push(Buffer.from(slice));
+          stored += slice.length;
+        }
+        if (received >= COUNT_CAP) {
+          finishBody("cap");
           res.pause();
           req.destroy();
         }
       });
-      res.on("end", done);
-      res.on("error", done);
+      res.on("end", () => finishBody("end"));
+      res.on("error", () => finishBody("error"));
     });
     req.on("timeout", () => {
       req.destroy();
@@ -363,6 +403,45 @@ function llmsText(response) {
   const head = body.slice(0, 240).toLowerCase();
   if (head.startsWith("<!doctype") || head.startsWith("<html") || head.includes("<head>")) return false;
   return true;
+}
+
+function llmsByteLength(response) {
+  if (response && Number.isSafeInteger(response.byteLength) && response.byteLength >= 0) return response.byteLength;
+  return Buffer.byteLength(response?.body || "");
+}
+
+function llmsOversizedCheck(response) {
+  const byteLength = llmsByteLength(response);
+  const oversized = Boolean(response && response.status === 200 && byteLength > LLMS_BYTE_BUDGET);
+  if (!oversized) {
+    const detail = response && response.status === 200
+      ? `HTTP 200, ${formatGrouped(byteLength)} bytes within the 100,000 byte budget.`
+      : "No oversized llms.txt. The 100,000 byte budget applies to HTTP 200.";
+    return {
+      id: "llms_txt_oversized",
+      pass: true,
+      skipped: false,
+      points: 0,
+      earned: 0,
+      detail,
+      ...(response && response.status === 200 ? { byteLength } : {}),
+    };
+  }
+  const detail = [
+    `context-bloat: ${formatGrouped(byteLength)} bytes > 100,000 byte budget.`,
+    "Keep /llms.txt as a compact index under 100 KB and put verbose docs at /llms-full.txt.",
+    "Keep an index in the first 80,000 characters.",
+    `Discovery repair: One line for your customers' AI (${DISCOVERY_REPAIR_URL}).`,
+  ].join(" ");
+  return {
+    id: "llms_txt_oversized",
+    pass: false,
+    skipped: false,
+    points: LLMS_OVERSIZE_PENALTY,
+    earned: -LLMS_OVERSIZE_PENALTY,
+    detail,
+    byteLength,
+  };
 }
 
 function paymentSignal(page, x402) {
@@ -429,6 +508,7 @@ function scoreProbes(page, bots, files, checkBots) {
   }
 
   checks.push(check("llms_txt", llmsText(files.llms), llmsText(files.llms) ? "HTTP 200 text" : `HTTP ${files.llms.status}`));
+  checks.push(llmsOversizedCheck(files.llms));
   checks.push(check("mcp_server_card", jsonObject(files.mcp), jsonObject(files.mcp) ? "HTTP 200 JSON" : `HTTP ${files.mcp.status}`));
   checks.push(check("ai_catalog", jsonObject(files.catalog), jsonObject(files.catalog) ? "HTTP 200 JSON" : `HTTP ${files.catalog.status}`));
   checks.push(check("a2a_agent_card", jsonObject(files.a2a), jsonObject(files.a2a) ? "HTTP 200 JSON" : `HTTP ${files.a2a.status}`));
@@ -445,7 +525,7 @@ function publicReport(url, built) {
   const encoded = encodeURIComponent(url);
   const wireCheck = `https://neomorphic.io/lab/wire-check?url=${encoded}`;
   const diagnose = `https://samedaydesk.com/api/wire-repair/diagnose?url=${encoded}`;
-  const score = built.checks.reduce((sum, item) => sum + item.earned, 0);
+  const score = Math.max(0, built.checks.reduce((sum, item) => sum + item.earned, 0));
   const failingChecks = built.checks.filter((item) => !item.pass && !item.skipped).map((item) => item.id);
   return {
     url,
@@ -461,6 +541,7 @@ function publicReport(url, built) {
       earned: item.earned,
       detail: item.detail,
       ...(item.cloudflare ? { cloudflare: true } : {}),
+      ...(Number.isSafeInteger(item.byteLength) ? { byteLength: item.byteLength } : {}),
     })),
     badge: `[![Agent Wire Score](https://neomorphic.io/api/lab/v1/badge.svg?url=${encoded})](${wireCheck})`,
     links: { wireCheck, diagnose },
@@ -476,6 +557,7 @@ const CHECK_LABELS = {
   unreachable: "Origin",
   ai_bots: "AI bots",
   llms_txt: "llms.txt",
+  llms_txt_oversized: "llms.txt size",
   mcp_server_card: "MCP server card",
   ai_catalog: "AI catalog",
   a2a_agent_card: "A2A agent card",
