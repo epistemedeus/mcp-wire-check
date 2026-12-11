@@ -365,27 +365,72 @@ function nodeRequest(target, ua, timeoutMs) {
   });
 }
 
-function isRedirect(status) {
-  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+const LLMS_REDIRECT_STATUSES = new Set([301, 302, 307, 308]);
+
+function isLlmsRedirect(status) {
+  return LLMS_REDIRECT_STATUSES.has(status);
 }
 
-async function fetchFollowing(startUrl, ua, options) {
-  let current = startUrl;
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    const target = await pinTarget(current, options);
-    let response;
-    try {
-      response = options.requestImpl
-        ? normalize(await options.requestImpl(target, { ua }))
-        : await nodeRequest(target, ua, options.timeoutMs);
-    } catch (error) {
-      if (error instanceof ProbeError) throw error;
-      return emptyResponse();
-    }
-    if (!isRedirect(response.status) || !response.location || hop === MAX_REDIRECTS) return response;
-    current = new URL(response.location, current).href;
+async function requestTarget(target, ua, options) {
+  try {
+    const raw = options.requestImpl
+      ? await options.requestImpl(target, { ua })
+      : await nodeRequest(target, ua, options.timeoutMs);
+    return normalize(raw);
+  } catch (error) {
+    if (error instanceof ProbeError) throw error;
+    return emptyResponse();
   }
-  return emptyResponse();
+}
+
+async function fetchOnce(startUrl, ua, options) {
+  const target = await pinTarget(startUrl, options);
+  return requestTarget(target, ua, options);
+}
+
+function resolveRedirect(current, location) {
+  const text = String(location || "").trim();
+  if (!text || text.length > 2048 || /[\u0000-\u0020\\]/.test(text)) return null;
+  let next;
+  try {
+    next = new URL(text, current);
+  } catch {
+    return null;
+  }
+  next.hash = "";
+  return next;
+}
+
+async function guardLlmsRedirect(nextUrl, approvedOrigin, options) {
+  if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
+    throw new ProbeError("ssrf_blocked", "scheme");
+  }
+  if (nextUrl.username || nextUrl.password) throw new ProbeError("ssrf_blocked", "credentials");
+  const host = stripHost(nextUrl.hostname);
+  const judgment = isIP(host) ? assessAddress(host) : null;
+  const loopback = isExactLoopback(host) || judgment?.reason === "loopback";
+  if (loopback && nextUrl.origin !== approvedOrigin) throw new ProbeError("ssrf_blocked", "loopback");
+  await pinTarget(nextUrl.href, options);
+}
+
+async function fetchLlms(startUrl, ua, options) {
+  let current = startUrl;
+  const approvedOrigin = new URL(startUrl).origin;
+  for (let followed = 0; ; followed += 1) {
+    const target = await pinTarget(current, options);
+    const response = await requestTarget(target, ua, options);
+    const location = response.location;
+    if (!isLlmsRedirect(response.status) || !location || followed >= MAX_REDIRECTS) {
+      if (followed >= MAX_REDIRECTS && isLlmsRedirect(response.status) && location) {
+        return { ...response, redirectLimited: true };
+      }
+      return response;
+    }
+    const nextUrl = resolveRedirect(current, location);
+    if (!nextUrl) return response;
+    await guardLlmsRedirect(nextUrl, approvedOrigin, options);
+    current = nextUrl.href;
+  }
 }
 
 function jsonObject(response) {
@@ -403,6 +448,81 @@ function llmsText(response) {
   const head = body.slice(0, 240).toLowerCase();
   if (head.startsWith("<!doctype") || head.startsWith("<html") || head.includes("<head>")) return false;
   return true;
+}
+
+function llmsDetail(response) {
+  if (llmsText(response)) return "HTTP 200 text";
+  if (response?.redirectLimited) return "Redirect limit reached.";
+  return `HTTP ${response?.status || 0}`;
+}
+
+function headerPresent(headers, name) {
+  const value = headers?.[name];
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function wwwPaymentChallenge(headers) {
+  const www = headers?.["www-authenticate"] || "";
+  return /\bpayment\b/i.test(www) || /x402/i.test(www);
+}
+
+function hasX402Accepts(json) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) return false;
+  if (!Array.isArray(json.accepts) || json.accepts.length === 0) return false;
+  return json.accepts.every((item) => item && typeof item === "object" && !Array.isArray(item));
+}
+
+function isMppChallengeObject(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const method = typeof value.method === "string" && value.method.trim().length > 0;
+  const intent = typeof value.intent === "string" && value.intent.trim().length > 0;
+  const realm = typeof value.realm === "string" && value.realm.trim().length > 0;
+  const request = Boolean(value.request && typeof value.request === "object" && !Array.isArray(value.request));
+  return method || intent || realm || request;
+}
+
+function hasMppChallenge(json) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) return false;
+  if (isMppChallengeObject(json.challenge)) return true;
+  if (isMppChallengeObject(json.mpp)) return true;
+  return Boolean(json.mpp && typeof json.mpp === "object" && isMppChallengeObject(json.mpp.challenge));
+}
+
+function paymentRequirementsBody(response) {
+  return hasX402Accepts(response?.json) || hasMppChallenge(response?.json);
+}
+
+function isBare402(response) {
+  if (!response || response.status !== 402) return false;
+  if (headerPresent(response.headers, "payment-required")) return false;
+  if (wwwPaymentChallenge(response.headers)) return false;
+  if (paymentRequirementsBody(response)) return false;
+  return true;
+}
+
+function bare402Check(responses) {
+  const bare = responses.some((response) => isBare402(response));
+  if (!bare) {
+    const challenged = responses.some((response) => response && response.status === 402);
+    return {
+      id: "bare_402",
+      pass: true,
+      skipped: false,
+      points: 0,
+      earned: 0,
+      detail: challenged
+        ? "HTTP 402 includes a payment challenge."
+        : "No bare HTTP 402.",
+    };
+  }
+  return {
+    id: "bare_402",
+    pass: false,
+    skipped: false,
+    points: 0,
+    earned: 0,
+    detail: "HTTP 402 without a PAYMENT-REQUIRED header, a WWW-Authenticate payment challenge, or a JSON payment requirements body. Do not sign. This is a credit or empty 402, not a price.",
+  };
 }
 
 function llmsByteLength(response) {
@@ -466,7 +586,7 @@ function collapsed(id, detail) {
   };
 }
 
-function scoreProbes(page, bots, files, checkBots) {
+function scoreProbes(page, bots, files, checkBots, routeResponses = []) {
   const discovery = [files.llms, files.mcp, files.catalog, files.a2a, files.x402];
   const statuses = [page, ...discovery].map((item) => item.status);
   if (statuses.every((status) => status === 401)) {
@@ -507,13 +627,22 @@ function scoreProbes(page, bots, files, checkBots) {
     checks.push({ ...check("ai_bots", pass, detail), cloudflare });
   }
 
-  checks.push(check("llms_txt", llmsText(files.llms), llmsText(files.llms) ? "HTTP 200 text" : `HTTP ${files.llms.status}`));
+  checks.push(check("llms_txt", llmsText(files.llms), llmsDetail(files.llms)));
   checks.push(llmsOversizedCheck(files.llms));
   checks.push(check("mcp_server_card", jsonObject(files.mcp), jsonObject(files.mcp) ? "HTTP 200 JSON" : `HTTP ${files.mcp.status}`));
   checks.push(check("ai_catalog", jsonObject(files.catalog), jsonObject(files.catalog) ? "HTTP 200 JSON" : `HTTP ${files.catalog.status}`));
   checks.push(check("a2a_agent_card", jsonObject(files.a2a), jsonObject(files.a2a) ? "HTTP 200 JSON" : `HTTP ${files.a2a.status}`));
   const paid = paymentSignal(page, files.x402);
   checks.push(check("payment_rail", Boolean(paid), paid || "No x402 or MPP payment signal"));
+  checks.push(bare402Check([
+    page,
+    files.llms,
+    files.mcp,
+    files.catalog,
+    files.a2a,
+    files.x402,
+    ...routeResponses,
+  ]));
 
   let classification = "ok";
   if (checks.some((item) => item.id === "ai_bots" && !item.pass && item.cloudflare)) classification = "ai_bot_blocked";
@@ -562,6 +691,7 @@ const CHECK_LABELS = {
   ai_catalog: "AI catalog",
   a2a_agent_card: "A2A agent card",
   payment_rail: "x402 or MPP",
+  bare_402: "Bare HTTP 402",
 };
 
 export function renderSummary(report) {
@@ -609,17 +739,28 @@ async function audit(url, options) {
     a2a: `${origin}/.well-known/agent-card.json`,
     x402: `${origin}/.well-known/x402`,
   };
-  const pagePromise = fetchFollowing(pageUrl, BROWSER_UA, options);
+  const pagePromise = fetchOnce(pageUrl, BROWSER_UA, options);
   const botPromise = options.checkBots
     ? Promise.all(BOTS.map(async (bot) => {
-      const response = await fetchFollowing(pageUrl, bot.ua, options);
-      return { name: bot.name, status: response.status, cloudflare: response.status >= 400 && response.cloudflare };
+      const response = await fetchOnce(pageUrl, bot.ua, options);
+      return {
+        name: bot.name,
+        status: response.status,
+        cloudflare: response.status >= 400 && response.cloudflare,
+        response,
+      };
     }))
     : Promise.resolve([]);
-  const filePromise = Promise.all(Object.entries(files).map(async ([key, href]) => [key, await fetchFollowing(href, BROWSER_UA, options)]));
-  const [page, bots, fileRows] = await Promise.all([pagePromise, botPromise, filePromise]);
+  const filePromise = Promise.all(Object.entries(files).map(async ([key, href]) => {
+    const response = key === "llms"
+      ? await fetchLlms(href, BROWSER_UA, options)
+      : await fetchOnce(href, BROWSER_UA, options);
+    return [key, response];
+  }));
+  const [page, botReads, fileRows] = await Promise.all([pagePromise, botPromise, filePromise]);
   const loaded = Object.fromEntries(fileRows);
-  return publicReport(pageUrl, scoreProbes(page, bots, loaded, options.checkBots));
+  const bots = botReads.map(({ response, ...bot }) => bot);
+  return publicReport(pageUrl, scoreProbes(page, bots, loaded, options.checkBots, botReads.map((bot) => bot.response)));
 }
 
 function parseFailBelow(value) {
