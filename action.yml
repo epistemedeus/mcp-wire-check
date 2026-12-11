@@ -23,6 +23,10 @@ inputs:
   mcp-url:
     description: Optional public MCP URL. When set, sends initialize, the initialized notification, and tools/list, then writes an MCP Budget badge. No cookies, tokens, or tools/call.
     required: false
+  comment:
+    description: When true on a pull_request event, post or update one sticky pull request comment. Skips without failing the step when this is not a pull request, the token is missing, or the token lacks pull-requests write.
+    required: false
+    default: "false"
 outputs:
   score:
     description: Wire Score from 0 to 100.
@@ -65,4 +69,6 @@ runs:
         INPUT_CHECK_BOTS: ${{ inputs.check-bots }}
         INPUT_GITHUB_STEP_SUMMARY: ${{ inputs.github-step-summary }}
         INPUT_MCP_URL: ${{ inputs.mcp-url }}
+        INPUT_COMMENT: ${{ inputs.comment }}
+        GITHUB_TOKEN: ${{ github.token }}
       run: node ${{ github.action_path }}/run.mjs

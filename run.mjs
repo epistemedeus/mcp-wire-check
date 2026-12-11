@@ -4,7 +4,7 @@
 // Read-only public HTTPS probe. No npm dependencies.
 
 import { lookup } from "node:dns/promises";
-import { appendFileSync, realpathSync } from "node:fs";
+import { appendFileSync, readFileSync, realpathSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import { isIP } from "node:net";
@@ -17,6 +17,64 @@ const COUNT_CAP = 262144;
 const LLMS_BYTE_BUDGET = 100000;
 const LLMS_OVERSIZE_PENALTY = 15;
 const DISCOVERY_REPAIR_URL = "https://samedaydesk.com/care/buy?offer=agent_front_door";
+const WORKFLOW_REPAIR_URL = "https://samedaydesk.com/checkout?offer=agent_workflow";
+const MCP_SERVER_REPAIR_URL = "https://samedaydesk.com/checkout?offer=agent_mcp_server";
+const PAYMENT_REPAIR_URL = "https://samedaydesk.com/care/buy?offer=machine_payment_route";
+const STOREFRONT_REPAIR_URL = "https://samedaydesk.com/care/buy?offer=agent_storefront";
+const WATCH_REPAIR_URL = "https://samedaydesk.com/care/buy?offer=keep_it_working";
+export const COMMENT_MARKER = "<!-- mcp-wire-check -->";
+export const LEADERBOARD_URL = "https://neomorphic.io/lab/leaderboard/?src=wire-check";
+export const REPAIR_OFFERS = Object.freeze([
+  Object.freeze({ id: "agent_workflow", name: "Hand one job to AI", usd: 149, price: "$149", url: WORKFLOW_REPAIR_URL }),
+  Object.freeze({ id: "agent_front_door", name: "One line for your customers' AI", usd: 249, price: "$249", url: DISCOVERY_REPAIR_URL }),
+  Object.freeze({ id: "agent_mcp_server", name: "Put your app inside ChatGPT and Claude", usd: 349, price: "$349", url: MCP_SERVER_REPAIR_URL }),
+  Object.freeze({ id: "machine_payment_route", name: "Get paid by AI agents", usd: 499, price: "$499", url: PAYMENT_REPAIR_URL }),
+  Object.freeze({ id: "agent_storefront", name: "A shop AI agents can buy from", usd: 999, price: "$999", url: STOREFRONT_REPAIR_URL }),
+  Object.freeze({ id: "keep_it_working", name: "Keep it working", usd: 100, interval: "month", price: "$100/mo", url: WATCH_REPAIR_URL }),
+]);
+const PUBLISHED_USD = Object.freeze({
+  agent_workflow: 149,
+  agent_front_door: 249,
+  agent_mcp_server: 349,
+  machine_payment_route: 499,
+  agent_storefront: 999,
+  keep_it_working: 100,
+});
+if (REPAIR_OFFERS.length !== 6 || REPAIR_OFFERS.some((offer) => offer.usd !== PUBLISHED_USD[offer.id])) {
+  throw new Error("published SameDayDesk offer prices drifted");
+}
+if (REPAIR_OFFERS.find((offer) => offer.id === "keep_it_working").price !== "$100/mo") {
+  throw new Error("keep_it_working price drifted");
+}
+const OFFER_BY_ID = new Map(REPAIR_OFFERS.map((offer) => [offer.id, offer]));
+const CHECK_OFFER = Object.freeze({
+  ai_bots: "agent_workflow",
+  ai_bot_ua_blocked: "agent_workflow",
+  ai_bot_blocked: "agent_workflow",
+  browser_blocked: "agent_workflow",
+  llms_txt_oversized: "agent_workflow",
+  a2a_agent_card: "agent_workflow",
+  a2a_invalid_or_missing_card: "agent_workflow",
+  llms_txt: "agent_front_door",
+  llms_txt_missing: "agent_front_door",
+  endpoint_dead: "agent_front_door",
+  not_found: "agent_front_door",
+  server_error: "agent_front_door",
+  unreachable: "agent_front_door",
+  origin: "agent_front_door",
+  mcp_server_card: "agent_front_door",
+  sep2127_missing_canonical_server_card: "agent_front_door",
+  ai_catalog: "agent_front_door",
+  sep2127_missing_ai_catalog: "agent_front_door",
+  auth_gated: "agent_mcp_server",
+  auth_required: "agent_mcp_server",
+  bare_402: "machine_payment_route",
+  payment_rail: "machine_payment_route",
+  cors_missing_payment_required: "machine_payment_route",
+  x402_header_overflow_8192: "machine_payment_route",
+  x402_header_over_6500: "machine_payment_route",
+  x402_missing_bazaar_extension: "agent_storefront",
+});
 const DEFAULT_TIMEOUT_MS = 8000;
 const MCP_MAX_BODY_BYTES = 1024 * 1024;
 const MCP_PROTOCOL_VERSION = "2025-03-26";
@@ -561,7 +619,7 @@ function llmsOversizedCheck(response) {
     `context-bloat: ${formatGrouped(byteLength)} bytes > 100,000 byte budget.`,
     "Keep /llms.txt as a compact index under 100 KB and put verbose docs at /llms-full.txt.",
     "Keep an index in the first 80,000 characters.",
-    `Discovery repair: One line for your customers' AI (${DISCOVERY_REPAIR_URL}).`,
+    `Repair: ${OFFER_BY_ID.get("agent_workflow").name} (${WORKFLOW_REPAIR_URL}).`,
   ].join(" ");
   return {
     id: "llms_txt_oversized",
@@ -886,6 +944,224 @@ export function renderMcpComment(budget) {
   ].join("\n");
 }
 
+export function offerForCheck(id) {
+  const offerId = CHECK_OFFER[id];
+  return offerId ? OFFER_BY_ID.get(offerId) || null : null;
+}
+
+export function recommendRepair(ids) {
+  let best = null;
+  for (const id of ids || []) {
+    const offer = offerForCheck(id);
+    if (!offer || offer.id === "keep_it_working") continue;
+    if (!best || offer.usd > best.usd) best = offer;
+  }
+  return best || OFFER_BY_ID.get("keep_it_working");
+}
+
+function repairCell(check) {
+  if (!check || check.pass || check.skipped) return "";
+  const offer = offerForCheck(check.id);
+  if (!offer) return "";
+  return `[${offer.name}](${offer.url}) (${offer.price})`;
+}
+
+export function renderPullRequestComment(report) {
+  const checks = Array.isArray(report?.checks) ? report.checks : [];
+  const failing = Array.isArray(report?.failingChecks)
+    ? report.failingChecks
+    : checks.filter((item) => item && !item.pass && !item.skipped).map((item) => item.id);
+  const next = recommendRepair(failing);
+  const rows = checks.map((item) => {
+    const label = CHECK_LABELS[item.id] || item.id;
+    const result = item.skipped ? "skipped" : item.pass ? "pass" : "fail";
+    return `| ${label} | ${result} | ${item.earned}/${item.points} | ${repairCell(item)} |`;
+  });
+  const wireCheck = report?.links?.wireCheck || "https://neomorphic.io/lab/wire-check";
+  const diagnose = report?.links?.diagnose || "https://samedaydesk.com/api/wire-repair/diagnose";
+  const lines = [
+    COMMENT_MARKER,
+    "",
+    "## Wire Check",
+    "",
+    "| | |",
+    "| --- | --- |",
+    `| Score | ${report.score}/100 |`,
+    `| Grade | ${report.grade} |`,
+    `| URL | \`${cellText(report.url)}\` |`,
+    `| Failing checks | ${failing.length ? failing.join(", ") : "none"} |`,
+    `| Next | [${next.name}](${next.url}) (${next.price}) |`,
+    "",
+    "| Check | Result | Points | Repair |",
+    "| --- | --- | --- | --- |",
+    ...rows,
+    "",
+    `[Wire Check lab](${wireCheck})`,
+    "",
+    `[Repair diagnosis](${diagnose})`,
+    "",
+    `[Leaderboard](${LEADERBOARD_URL})`,
+    "",
+    "This score is this run's HTTP read, and it is not a guarantee.",
+    "",
+  ];
+  if (report?.mcpBudget) lines.push(renderMcpComment(report.mcpBudget).trimEnd(), "");
+  return lines.join("\n");
+}
+
+function commentApiAllowed(apiUrl, allowLoopback) {
+  let url;
+  try {
+    url = new URL(apiUrl);
+  } catch {
+    return false;
+  }
+  if (url.username || url.password) return false;
+  const hostname = stripHost(url.hostname);
+  if (allowLoopback && url.protocol === "http:" && isExactLoopback(hostname)) return true;
+  if (url.protocol !== "https:") return false;
+  if (blockedName(hostname)) return false;
+  if (isIP(hostname) && assessAddress(hostname).blocked) return false;
+  return true;
+}
+
+function readPullNumber(eventPath) {
+  if (!eventPath) return 0;
+  try {
+    const event = JSON.parse(readFileSync(eventPath, "utf8"));
+    const number = event?.pull_request?.number ?? event?.number;
+    if (typeof number === "number" && Number.isInteger(number) && number > 0) return number;
+    if (typeof number === "string" && /^\d+$/.test(number) && Number(number) > 0) return Number(number);
+  } catch {
+    return 0;
+  }
+  return 0;
+}
+
+function headerValue(headers, name) {
+  if (!headers) return "";
+  if (typeof headers.get === "function") return headers.get(name) || "";
+  const lower = name.toLowerCase();
+  return headers[lower] || headers[name] || "";
+}
+
+function nextPage(link) {
+  if (!link) return "";
+  for (const part of String(link).split(",")) {
+    const match = part.match(/<([^>]+)>;\s*rel="next"/);
+    if (match) return match[1];
+  }
+  return "";
+}
+
+function sameApiOrigin(next, api) {
+  try {
+    return new URL(next).origin === new URL(api).origin;
+  } catch {
+    return false;
+  }
+}
+
+async function githubJson(fetchImpl, url, token, method, payload) {
+  const response = await fetchImpl(url, {
+    method,
+    headers: {
+      Accept: "application/vnd.github+json",
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      "User-Agent": "mcp-wire-check",
+      "X-GitHub-Api-Version": "2022-11-28",
+    },
+    body: payload === undefined ? undefined : JSON.stringify(payload),
+    signal: AbortSignal.timeout(8000),
+  });
+  const text = await response.text();
+  let data = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+  }
+  return { status: response.status, link: headerValue(response.headers, "link"), data };
+}
+
+async function listIssueComments(fetchImpl, api, owner, repo, number, token) {
+  const comments = [];
+  let url = `${api}/repos/${owner}/${repo}/issues/${number}/comments?per_page=100`;
+  for (let page = 0; page < 5 && url; page += 1) {
+    const response = await githubJson(fetchImpl, url, token, "GET");
+    if (response.status === 401 || response.status === 403) return { ok: false, denied: true, comments };
+    if (response.status < 200 || response.status >= 300 || !Array.isArray(response.data)) {
+      return { ok: false, denied: false, comments };
+    }
+    comments.push(...response.data);
+    const next = nextPage(response.link);
+    if (!next || next === url || !sameApiOrigin(next, api)) break;
+    url = next;
+  }
+  return { ok: true, denied: false, comments };
+}
+
+async function createStickyComment(fetchImpl, api, owner, repo, number, token, body) {
+  const created = await githubJson(
+    fetchImpl,
+    `${api}/repos/${owner}/${repo}/issues/${number}/comments`,
+    token,
+    "POST",
+    { body },
+  );
+  if (created.status === 401 || created.status === 403) return { posted: false, reason: "pull_requests_write" };
+  if (created.status < 200 || created.status >= 300) return { posted: false, reason: "request_failed" };
+  const id = created.data && Number.isInteger(created.data.id) ? created.data.id : 0;
+  return { posted: true, updated: false, id };
+}
+
+export async function syncStickyComment(options = {}) {
+  const env = options.env || process.env;
+  const enabled = parseBool(options.comment !== undefined ? options.comment : env.INPUT_COMMENT, false);
+  if (!enabled) return { posted: false, reason: "comment_disabled" };
+  const eventName = String(options.eventName !== undefined ? options.eventName : (env.GITHUB_EVENT_NAME || ""));
+  if (eventName !== "pull_request") return { posted: false, reason: "not_pull_request" };
+  const token = String(options.token !== undefined ? options.token : (env.GITHUB_TOKEN || "")).trim();
+  if (!token) return { posted: false, reason: "missing_token" };
+  const repository = String(options.repository !== undefined ? options.repository : (env.GITHUB_REPOSITORY || ""));
+  const repoMatch = repository.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/);
+  if (!repoMatch) return { posted: false, reason: "missing_repository" };
+  const owner = repoMatch[1];
+  const repo = repoMatch[2];
+  const number = options.pullNumber || readPullNumber(options.eventPath !== undefined ? options.eventPath : env.GITHUB_EVENT_PATH);
+  if (!number) return { posted: false, reason: "missing_pull_request" };
+  const api = String(options.apiUrl !== undefined ? options.apiUrl : (env.GITHUB_API_URL || "https://api.github.com")).replace(/\/$/, "");
+  if (!commentApiAllowed(api, options.allowLoopback === true)) return { posted: false, reason: "api_refused" };
+  const body = String(options.body || "");
+  if (!body.includes(COMMENT_MARKER)) return { posted: false, reason: "missing_marker" };
+  const fetchImpl = options.fetchImpl || globalThis.fetch;
+  try {
+    const listed = await listIssueComments(fetchImpl, api, owner, repo, number, token);
+    if (listed.denied) return { posted: false, reason: "pull_requests_write" };
+    if (!listed.ok) return { posted: false, reason: "request_failed" };
+    const sticky = listed.comments
+      .filter((row) => row && typeof row.body === "string" && row.body.includes(COMMENT_MARKER) && Number.isInteger(row.id) && row.id > 0)
+      .sort((a, b) => a.id - b.id)[0];
+    if (!sticky) return createStickyComment(fetchImpl, api, owner, repo, number, token, body);
+    const updated = await githubJson(
+      fetchImpl,
+      `${api}/repos/${owner}/${repo}/issues/comments/${sticky.id}`,
+      token,
+      "PATCH",
+      { body },
+    );
+    if (updated.status === 401 || updated.status === 403) return { posted: false, reason: "pull_requests_write" };
+    if (updated.status === 404) return createStickyComment(fetchImpl, api, owner, repo, number, token, body);
+    if (updated.status < 200 || updated.status >= 300) return { posted: false, reason: "request_failed" };
+    return { posted: true, updated: true, id: sticky.id };
+  } catch {
+    return { posted: false, reason: "request_failed" };
+  }
+}
+
 function failedBudget(url, detail) {
   const budget = { ok: false, url, detail };
   budget.pr_comment_markdown = renderMcpComment(budget);
@@ -1187,6 +1463,7 @@ export async function run(options = {}) {
       options.stepSummary !== undefined ? options.stepSummary : env.INPUT_GITHUB_STEP_SUMMARY,
       true,
     );
+    const wantComment = parseBool(options.comment !== undefined ? options.comment : env.INPUT_COMMENT, false);
     const url = String(options.url !== undefined ? options.url : (env.INPUT_URL || "")).trim();
     if (!url) throw new ProbeError("invalid_input", "url");
     const mcpUrl = String(options.mcpUrl !== undefined ? options.mcpUrl : (env.INPUT_MCP_URL || "")).trim();
@@ -1222,7 +1499,23 @@ export async function run(options = {}) {
       console.log("MCP Budget unavailable");
     }
     if (code === 1) console.log(`::error::Wire Score ${report.score} is below the fail-below threshold`);
-    return { code, report };
+    let comment = { posted: false, reason: "comment_disabled" };
+    if (wantComment) {
+      try {
+        comment = await syncStickyComment({
+          env,
+          comment: true,
+          allowLoopback: probeOptions.allowLoopback,
+          body: renderPullRequestComment(report),
+          fetchImpl: options.fetchImpl,
+        });
+      } catch {
+        comment = { posted: false, reason: "request_failed" };
+      }
+      if (comment.posted) console.log(`Wire Check comment ${comment.updated ? "updated" : "created"}`);
+      else console.log(`Wire Check comment skipped: ${comment.reason}`);
+    }
+    return { code, report, comment };
   } catch (error) {
     const code = error instanceof ProbeError ? error.code : "probe_failed";
     const reason = error instanceof ProbeError ? error.reason : "probe_failed";
