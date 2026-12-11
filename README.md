@@ -14,16 +14,19 @@ Release `v0.1.0` is still the published action. It runs the Python `initialize` 
 | --- | --- | --- |
 | Origin | 15 | Browser GET returns HTTP 2xx, or HTTP 402 |
 | AI bots | 25 | GPTBot, ClaudeBot, and PerplexityBot are allowed. A Cloudflare or WAF HTTP 403 fails this check. |
-| llms.txt | 15 | `/llms.txt` returns non-empty text |
-| llms.txt size | 0, or -15 | HTTP 200 at or under 100,000 bytes. A larger file fails `llms_txt_oversized` and subtracts 15. A missing file stays on `llms_txt`. |
+| llms.txt | 15 | `/llms.txt` returns non-empty text. This path follows at most 3 redirects (`301`, `302`, `307`, `308`). Each hop is checked with the public-address guard before a socket opens. |
+| llms.txt size | 0, or -15 | HTTP 200 at or under 100,000 bytes, measured on the final response after those redirects. A larger file fails `llms_txt_oversized` and subtracts 15. A missing file stays on `llms_txt`. |
 | MCP server card | 15 | `/.well-known/mcp/server-card.json` returns a JSON object |
 | AI catalog | 10 | `/.well-known/ai-catalog.json` returns a JSON object |
 | A2A agent card | 10 | `/.well-known/agent-card.json` returns a JSON object |
 | x402 or MPP | 10 | HTTP 402, a payment header, or `/.well-known/x402` JSON |
+| Bare HTTP 402 | 0 | Pass unless a probed route returns HTTP 402 with no `PAYMENT-REQUIRED` header, no `WWW-Authenticate` payment challenge, and no JSON payment requirements body (an x402 `accepts` array or an MPP challenge). That failure is `bare_402`. |
 
 Grades: A at 90, B at 80, C at 70, D at 60, F below 60. `fail-below: 0` records the score and does not fail the step. A refused URL exits 2 and does not send the request.
 
-The runner measures `/llms.txt` in bytes. HTTP 200 over 100,000 bytes is context-bloat: keep `/llms.txt` as a compact index under 100 KB and put verbose docs at `/llms-full.txt`. That failure subtracts 15 points from the score. The repair is the same discovery line as a missing file, One line for your customers' AI. The runner does not measure payment-header byte length. Use the diagnosis URL for the 499 USD header and CORS case.
+The runner measures `/llms.txt` in bytes. HTTP 200 over 100,000 bytes is context-bloat: keep `/llms.txt` as a compact index under 100 KB and put verbose docs at `/llms-full.txt`. That failure subtracts 15 points from the score. The repair is the same discovery line as a missing file, One line for your customers' AI. `/llms.txt` is the only read that follows redirects, and only `301`, `302`, `307`, and `308`, at most 3 times. A redirect to a private, loopback, metadata, or non-http(s) target is refused before a socket opens. Origin, bot, card, catalog, and payment reads do not follow redirects.
+
+A bare HTTP 402 is not a price. Do not sign it. `bare_402` does not add a repair and does not change the published prices. The 499 USD repair stays for a `PAYMENT-REQUIRED` header that exists and is wrong. The runner does not measure payment-header byte length. Use the diagnosis URL for the 499 USD header and CORS case.
 
 ## Repairs
 

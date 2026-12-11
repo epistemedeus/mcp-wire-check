@@ -651,6 +651,386 @@ test("a missing llms.txt stays on the existing check", async () => {
   }
 });
 
+function compactLlms(body = "# Docs\n\nA compact index.\n") {
+  return (req, res, url) => {
+    if (url.pathname === "/llms.txt") {
+      res.writeHead(301, { location: "/docs/llms.txt" });
+      res.end();
+      return;
+    }
+    if (url.pathname === "/docs/llms.txt") {
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      res.end(body);
+      return;
+    }
+    aGrade(req, res, url);
+  };
+}
+
+test("a 301 to an oversized /docs/llms.txt is flagged llms_txt_oversized", async () => {
+  const payload = Buffer.alloc(135734, 0x61);
+  const site = await listen((req, res, url) => {
+    if (url.pathname === "/llms.txt") {
+      res.writeHead(301, { location: "/docs/llms.txt" });
+      res.end();
+      return;
+    }
+    if (url.pathname === "/docs/llms.txt") {
+      res.writeHead(200, {
+        "content-type": "text/plain; charset=utf-8",
+        "content-length": String(payload.length),
+      });
+      res.end(payload);
+      return;
+    }
+    aGrade(req, res, url);
+  });
+  try {
+    const result = await run({ url: site.url, allowLoopback: true, checkBots: false, stepSummary: false });
+    const size = sizeCheck(result.report);
+    const presence = result.report.checks.find((item) => item.id === "llms_txt");
+    const paths = site.seen.map((hit) => hit.path);
+    assert.equal(result.code, 0);
+    assert.equal(result.report.score, 85);
+    assert.equal(result.report.grade, "B");
+    assert.equal(paths.includes("/llms.txt"), true);
+    assert.equal(paths.includes("/docs/llms.txt"), true);
+    assert.equal(presence.pass, true);
+    assert.equal(presence.earned, 15);
+    assert.equal(size.pass, false);
+    assert.equal(size.earned, -15);
+    assert.equal(size.byteLength, 135734);
+    assert.equal(result.report.failingChecks.includes("llms_txt_oversized"), true);
+    assert.match(size.detail, /135,734 bytes > 100,000 byte budget/);
+  } finally {
+    await site.close();
+  }
+});
+
+test("a 301 to a compact /docs/llms.txt passes", async () => {
+  const body = "# Docs\n\nA compact index.\n";
+  const site = await listen(compactLlms(body));
+  try {
+    const result = await run({ url: site.url, allowLoopback: true, checkBots: false, stepSummary: false });
+    const size = sizeCheck(result.report);
+    assert.equal(result.code, 0);
+    assert.equal(result.report.score, 100);
+    assert.equal(result.report.grade, "A");
+    assert.deepEqual(result.report.failingChecks, []);
+    assert.equal(size.pass, true);
+    assert.equal(size.byteLength, Buffer.byteLength(body));
+    assert.equal(result.report.checks.find((item) => item.id === "llms_txt").pass, true);
+    assert.equal(site.seen.some((hit) => hit.path === "/docs/llms.txt"), true);
+  } finally {
+    await site.close();
+  }
+});
+
+test("302, 307, and 308 to a compact /docs/llms.txt pass", async () => {
+  for (const status of [302, 307, 308]) {
+    const site = await listen((req, res, url) => {
+      if (url.pathname === "/llms.txt") {
+        res.writeHead(status, { location: "/docs/llms.txt" });
+        res.end();
+        return;
+      }
+      if (url.pathname === "/docs/llms.txt") {
+        res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+        res.end("# Docs\n\nA compact index.\n");
+        return;
+      }
+      aGrade(req, res, url);
+    });
+    try {
+      const result = await run({ url: site.url, allowLoopback: true, checkBots: false, stepSummary: false });
+      assert.equal(result.report.score, 100, String(status));
+      assert.equal(result.report.failingChecks.includes("llms_txt"), false, String(status));
+      assert.equal(sizeCheck(result.report).pass, true, String(status));
+      assert.equal(site.seen.some((hit) => hit.path === "/docs/llms.txt"), true, String(status));
+    } finally {
+      await site.close();
+    }
+  }
+});
+
+test("a 303 on /llms.txt is not followed", async () => {
+  const site = await listen((req, res, url) => {
+    if (url.pathname === "/llms.txt") {
+      res.writeHead(303, { location: "/docs/llms.txt" });
+      res.end();
+      return;
+    }
+    if (url.pathname === "/docs/llms.txt") {
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      res.end(Buffer.alloc(135734, 0x61));
+      return;
+    }
+    aGrade(req, res, url);
+  });
+  try {
+    const result = await run({ url: site.url, allowLoopback: true, checkBots: false, stepSummary: false });
+    const presence = result.report.checks.find((item) => item.id === "llms_txt");
+    assert.equal(result.code, 0);
+    assert.equal(site.seen.some((hit) => hit.path === "/docs/llms.txt"), false);
+    assert.equal(presence.pass, false);
+    assert.match(presence.detail, /HTTP 303/);
+    assert.equal(sizeCheck(result.report).pass, true);
+    assert.equal(result.report.failingChecks.includes("llms_txt_oversized"), false);
+  } finally {
+    await site.close();
+  }
+});
+
+test("page and discovery checks do not follow redirects", async () => {
+  const sink = await listen((_req, res) => {
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end("sink");
+  });
+  const sinkPort = new URL(sink.url).port;
+  const site = await listen((req, res, url) => {
+    if (url.pathname === "/") {
+      res.writeHead(302, { location: "/landed" });
+      res.end();
+      return;
+    }
+    if (url.pathname === "/.well-known/mcp/server-card.json") {
+      res.writeHead(301, { location: `http://127.0.0.1:${sinkPort}/stolen` });
+      res.end();
+      return;
+    }
+    if (url.pathname === "/landed") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<html>landed</html>");
+      return;
+    }
+    aGrade(req, res, url);
+  });
+  try {
+    const result = await run({ url: site.url, allowLoopback: true, checkBots: false, stepSummary: false });
+    assert.equal(result.code, 0);
+    assert.equal(sink.seen.length, 0);
+    assert.equal(site.seen.some((hit) => hit.path === "/landed"), false);
+    assert.equal(result.report.checks.find((item) => item.id === "origin").pass, false);
+    assert.match(result.report.checks.find((item) => item.id === "origin").detail, /HTTP 302/);
+    assert.equal(result.report.checks.find((item) => item.id === "mcp_server_card").pass, false);
+    assert.match(result.report.checks.find((item) => item.id === "mcp_server_card").detail, /HTTP 301/);
+    assert.equal(result.report.checks.find((item) => item.id === "llms_txt").pass, true);
+  } finally {
+    await site.close();
+    await sink.close();
+  }
+});
+
+test("an llms.txt redirect to loopback, a private IP, metadata, or a non-http scheme is refused before connect", async () => {
+  const errors = [];
+  const logs = [];
+  const originalError = console.error;
+  const originalLog = console.log;
+  console.error = (line) => errors.push(String(line));
+  console.log = (line) => logs.push(String(line));
+  const sink = await listen((_req, res) => {
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end("sink");
+  });
+  const sinkPort = new URL(sink.url).port;
+  async function refuse(location, reason) {
+    const before = sink.seen.length;
+    const site = await listen((req, res, url) => {
+      if (url.pathname === "/llms.txt") {
+        res.writeHead(301, { location });
+        res.end();
+        return;
+      }
+      aGrade(req, res, url);
+    });
+    try {
+      const result = await run({ url: site.url, allowLoopback: true, checkBots: false, stepSummary: false });
+      assert.equal(result.code, 2, location);
+      assert.equal(result.error.reason, reason, location);
+      assert.equal(sink.seen.length, before, location);
+      assert.equal(site.seen.some((hit) => hit.path === "/docs/llms.txt"), false, location);
+    } finally {
+      await site.close();
+    }
+  }
+  try {
+    await refuse(`http://127.0.0.1:${sinkPort}/stolen`, "loopback");
+    await refuse("https://10.1.2.3/secret", "rfc1918");
+    await refuse("https://192.168.1.9/secret", "rfc1918");
+    await refuse("https://metadata.google.internal/computeMetadata/v1/", "metadata");
+    await refuse("file:///etc/passwd", "scheme");
+    await refuse("gopher://127.0.0.1/secret", "scheme");
+    const text = `${errors.join("\n")}\n${logs.join("\n")}`;
+    assert.equal(text.includes("etc/passwd"), false);
+    assert.equal(text.includes("/stolen"), false);
+    assert.equal(sink.seen.length, 0);
+  } finally {
+    console.error = originalError;
+    console.log = originalLog;
+    await sink.close();
+  }
+});
+
+test("more than 3 llms.txt redirects stop without another request", async () => {
+  const site = await listen((req, res, url) => {
+    const hop = url.pathname === "/llms.txt" ? 0 : Number(/^\/hop\/(\d+)$/.exec(url.pathname)?.[1]);
+    if (url.pathname === "/llms.txt" || /^\/hop\/\d+$/.test(url.pathname)) {
+      if (hop < 4) {
+        res.writeHead(301, { location: `/hop/${hop + 1}` });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      res.end("# Should not be fetched\n");
+      return;
+    }
+    aGrade(req, res, url);
+  });
+  try {
+    const result = await run({ url: site.url, allowLoopback: true, checkBots: false, stepSummary: false });
+    const paths = site.seen.map((hit) => hit.path);
+    const presence = result.report.checks.find((item) => item.id === "llms_txt");
+    assert.equal(result.code, 0);
+    assert.equal(paths.includes("/llms.txt"), true);
+    assert.equal(paths.includes("/hop/1"), true);
+    assert.equal(paths.includes("/hop/2"), true);
+    assert.equal(paths.includes("/hop/3"), true);
+    assert.equal(paths.includes("/hop/4"), false);
+    assert.equal(presence.pass, false);
+    assert.match(presence.detail, /Redirect limit reached/);
+    assert.equal(sizeCheck(result.report).pass, true);
+    assert.equal(result.report.failingChecks.includes("llms_txt_oversized"), false);
+  } finally {
+    await site.close();
+  }
+});
+
+test("exactly 3 llms.txt redirects still measure the final body", async () => {
+  const body = "# Docs\n\nThree hops, still compact.\n";
+  const site = await listen((req, res, url) => {
+    const hop = url.pathname === "/llms.txt" ? 0 : Number(/^\/hop\/(\d+)$/.exec(url.pathname)?.[1]);
+    if (url.pathname === "/llms.txt" || /^\/hop\/\d+$/.test(url.pathname)) {
+      if (hop < 3) {
+        res.writeHead(308, { location: `/hop/${hop + 1}` });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      res.end(body);
+      return;
+    }
+    aGrade(req, res, url);
+  });
+  try {
+    const result = await run({ url: site.url, allowLoopback: true, checkBots: false, stepSummary: false });
+    const paths = site.seen.map((hit) => hit.path);
+    assert.equal(result.report.score, 100);
+    assert.equal(paths.includes("/hop/3"), true);
+    assert.equal(paths.includes("/hop/4"), false);
+    assert.equal(sizeCheck(result.report).pass, true);
+    assert.equal(sizeCheck(result.report).byteLength, Buffer.byteLength(body));
+    assert.equal(result.report.checks.find((item) => item.id === "llms_txt").pass, true);
+  } finally {
+    await site.close();
+  }
+});
+
+function page402(headers, body, contentType = "text/plain; charset=utf-8") {
+  return (req, res, url) => {
+    if (url.pathname === "/") {
+      res.writeHead(402, { "content-type": contentType, ...headers });
+      res.end(body);
+      return;
+    }
+    aGrade(req, res, url);
+  };
+}
+
+test("a bare HTTP 402 without PAYMENT-REQUIRED is flagged bare_402", async () => {
+  const cases = [
+    page402({}, "payment required"),
+    page402({}, JSON.stringify({ error: "insufficient credits" }), "application/json"),
+    page402({}, JSON.stringify({ accepts: [] }), "application/json"),
+    page402({}, JSON.stringify({ accepts: ["exact"] }), "application/json"),
+    page402({ "www-authenticate": "Bearer realm=api" }, ""),
+  ];
+  for (const handler of cases) {
+    const site = await listen(handler);
+    try {
+      const result = await run({ url: site.url, allowLoopback: true, checkBots: false, stepSummary: false });
+      const bare = result.report.checks.find((item) => item.id === "bare_402");
+      assert.equal(result.code, 0);
+      assert.equal(result.report.score, 100);
+      assert.equal(bare.pass, false);
+      assert.equal(bare.points, 0);
+      assert.equal(bare.earned, 0);
+      assert.equal(result.report.failingChecks.includes("bare_402"), true);
+      assert.equal(result.report.classification, "gaps");
+      assert.match(bare.detail, /Do not sign/);
+      assert.equal(bare.detail.includes("\u2014"), false);
+      assert.equal(result.report.checks.find((item) => item.id === "origin").pass, true);
+      assert.equal(result.report.checks.find((item) => item.id === "payment_rail").pass, true);
+      const weights = {
+        origin: 15,
+        ai_bots: 25,
+        llms_txt: 15,
+        mcp_server_card: 15,
+        ai_catalog: 10,
+        a2a_agent_card: 10,
+        payment_rail: 10,
+      };
+      for (const [id, points] of Object.entries(weights)) {
+        assert.equal(result.report.checks.find((item) => item.id === id).points, points, id);
+      }
+    } finally {
+      await site.close();
+    }
+  }
+});
+
+test("HTTP 402 with a payment challenge is not bare_402", async () => {
+  const sentinel = "pay-402-do-not-leak";
+  const accepts = {
+    x402Version: 2,
+    accepts: [{ scheme: "exact", network: "eip155:8453", amount: "50000" }],
+  };
+  const mpp = {
+    challenge: {
+      id: "ch_1",
+      realm: "agents.example",
+      method: "evm",
+      intent: "charge",
+      request: { amount: "50000" },
+    },
+  };
+  const cases = [
+    page402({ "payment-required": sentinel }, ""),
+    page402({ "www-authenticate": 'Payment realm="agents.example", method="evm", intent="charge"' }, ""),
+    page402({}, JSON.stringify(accepts), "application/json"),
+    page402({}, JSON.stringify(mpp), "application/json"),
+  ];
+  for (const handler of cases) {
+    const site = await listen(handler);
+    try {
+      const result = await run({ url: site.url, allowLoopback: true, checkBots: false, stepSummary: false });
+      const bare = result.report.checks.find((item) => item.id === "bare_402");
+      assert.equal(result.code, 0);
+      assert.equal(result.report.score, 100);
+      assert.equal(result.report.grade, "A");
+      assert.equal(bare.pass, true);
+      assert.equal(bare.earned, 0);
+      assert.equal(result.report.failingChecks.includes("bare_402"), false);
+      assert.deepEqual(result.report.failingChecks, []);
+      assert.match(bare.detail, /payment challenge/);
+      const text = JSON.stringify(result.report);
+      assert.equal(text.includes(sentinel), false);
+      assert.equal(text.includes("\u2014"), false);
+    } finally {
+      await site.close();
+    }
+  }
+});
+
 test("mapped and documentation addresses stay blocked", () => {
   assert.equal(assessAddress("::ffff:10.0.0.1").reason, "rfc1918");
   assert.equal(assessAddress("::ffff:169.254.169.254").reason, "link_local");
