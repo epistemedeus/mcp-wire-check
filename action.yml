@@ -1,50 +1,38 @@
 name: MCP wire check
-description: Unpaid read-only MCP Streamable HTTP initialize, tools/list cursor, and schema check.
+description: Read-only public HTTPS wire score for AI bot access, discovery files, and x402 or MPP payment signals.
 author: SameDayDesk
 branding:
-  icon: activity
+  icon: shield
   color: blue
 inputs:
   url:
-    description: MCP endpoint URL. The check sends initialize and tools/list only.
+    description: Public HTTPS URL to audit. The action sends GET only and does not send cookies or tokens.
     required: true
-  protocol_version:
-    description: Protocol version offered to the server.
+  fail-below:
+    description: Fail the step when the Wire Score is below this 0-100 threshold. 0 does not fail on score.
     required: false
-    default: "2025-06-18"
-  timeout_seconds:
-    description: Per request timeout in seconds.
+    default: "0"
+  check-bots:
+    description: Probe GPTBot, ClaudeBot, and PerplexityBot when true.
     required: false
-    default: "30"
-  max_pages:
-    description: Maximum tools/list pages before the cursor cap fails the check.
+    default: "true"
+  github-step-summary:
+    description: Write the Markdown report to the GitHub step summary when true.
     required: false
-    default: "8"
-  strict:
-    description: When true, warnings fail the step.
-    required: false
-    default: "false"
-  units_url:
-    description: Commons units.json URL used to attach fix text.
-    required: false
-    default: https://neomorphic.io/commons/units.json
-  report_to_commons:
-    description: When true, emit a publish false Commons candidate for an unmatched error. Never writes to the network.
-    required: false
-    default: "false"
+    default: "true"
 outputs:
-  ok:
-    description: true when the report has no error findings.
-    value: ${{ steps.check.outputs.ok }}
-  error_count:
-    description: Number of error findings.
-    value: ${{ steps.check.outputs.error_count }}
-  warning_count:
-    description: Number of warning findings.
-    value: ${{ steps.check.outputs.warning_count }}
-  json:
-    description: JSON report. Tool schemas are omitted when the report is large.
-    value: ${{ steps.check.outputs.json }}
+  score:
+    description: Wire Score from 0 to 100.
+    value: ${{ steps.check.outputs.score }}
+  grade:
+    description: Letter grade from A to F.
+    value: ${{ steps.check.outputs.grade }}
+  failing-checks:
+    description: Comma-separated ids of failing checks.
+    value: ${{ steps.check.outputs.failing-checks }}
+  report-json:
+    description: JSON report without response bodies, cookies, or authorization headers.
+    value: ${{ steps.check.outputs.report-json }}
 runs:
   using: composite
   steps:
@@ -52,10 +40,7 @@ runs:
       shell: bash
       env:
         INPUT_URL: ${{ inputs.url }}
-        INPUT_PROTOCOL_VERSION: ${{ inputs.protocol_version }}
-        INPUT_TIMEOUT_SECONDS: ${{ inputs.timeout_seconds }}
-        INPUT_MAX_PAGES: ${{ inputs.max_pages }}
-        INPUT_STRICT: ${{ inputs.strict }}
-        INPUT_UNITS_URL: ${{ inputs.units_url }}
-        INPUT_REPORT_TO_COMMONS: ${{ inputs.report_to_commons }}
-      run: python3 "$GITHUB_ACTION_PATH/mcp_wire_check.py" --from-env
+        INPUT_FAIL_BELOW: ${{ inputs.fail-below }}
+        INPUT_CHECK_BOTS: ${{ inputs.check-bots }}
+        INPUT_GITHUB_STEP_SUMMARY: ${{ inputs.github-step-summary }}
+      run: node ${{ github.action_path }}/run.mjs
